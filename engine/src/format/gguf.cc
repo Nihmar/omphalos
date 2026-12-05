@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 
 namespace omph::gguf {
@@ -186,13 +188,87 @@ uint64_t type_nbytes(uint32_t type, const std::vector<uint64_t> & ne) {
 
 void File::release_data() const {
     const size_t page = (size_t) ::sysconf(_SC_PAGESIZE);
-    const size_t from = ((size_t) data_offset_ + page - 1) / page * page;
-    if (from < size_) {
-        (void) ::madvise(const_cast<uint8_t *>(base_) + from, size_ - from, MADV_DONTNEED);
+    for (const Shard & s : shards_) {
+        const size_t from = ((size_t) s.data_offset + page - 1) / page * page;
+        if (from < s.size) {
+            (void) ::madvise(const_cast<uint8_t *>(s.base) + from, s.size - from, MADV_DONTNEED);
+        }
     }
 }
 
-File::File(const std::string & path) {
+namespace {
+
+// Skips a metadata value of a split shard by its encoded length; the values
+// themselves were read from shard 0 already.
+void skip_value(Cursor & c, const ValueType t) {
+    switch (t) {
+        case ValueType::UINT8:
+        case ValueType::INT8:
+        case ValueType::BOOL: (void) c.u8(); break;
+        case ValueType::UINT16:
+        case ValueType::INT16: (void) c.u16(); break;
+        case ValueType::UINT32:
+        case ValueType::INT32:
+        case ValueType::FLOAT32: (void) c.u32(); break;
+        case ValueType::UINT64:
+        case ValueType::INT64:
+        case ValueType::FLOAT64: (void) c.u64(); break;
+        case ValueType::STRING: {
+            const uint64_t n = c.u64();
+            c.need((size_t) n);
+            c.p += n;
+            break;
+        }
+        case ValueType::ARRAY: {
+            const ValueType elem = (ValueType) c.u32();
+            const uint64_t n = c.u64();
+            for (uint64_t k = 0; k < n; ++k) {
+                skip_value(c, elem);
+            }
+            break;
+        }
+        default: fail("unknown value type " + std::to_string((uint32_t) t));
+    }
+}
+
+} // namespace
+
+// The shard paths of a split GGUF: the caller's file name carries the
+// "-NNNNN-of-MMMMM" suffix gguf-split writes (#573).
+std::vector<std::string> File::split_paths(const std::string & path, const uint64_t count) {
+    const size_t slash = path.find_last_of('/');
+    const size_t name = slash == std::string::npos ? 0 : slash + 1;
+    const size_t dash = path.find("-of-", name);
+    if (dash == std::string::npos) {
+        fail("split GGUF has no -of- suffix in its name: " + path);
+    }
+    // the number before "-of-" and its zero padding
+    size_t first = dash;
+    while (first > name && std::isdigit((unsigned char) path[first - 1])) {
+        --first;
+    }
+    const size_t width = dash - first;
+    if (width == 0) {
+        fail("split GGUF has no shard number: " + path);
+    }
+    const size_t tail_begin = dash + 4;
+    size_t tail_end = tail_begin;
+    while (tail_end < path.size() && std::isdigit((unsigned char) path[tail_end])) {
+        ++tail_end;
+    }
+    const std::string tail = path.substr(tail_end);
+    std::vector<std::string> out;
+    out.reserve((size_t) count);
+    for (uint64_t i = 0; i < count; ++i) {
+        char num[32];
+        std::snprintf(num, sizeof num, "%0*llu", (int) width, (unsigned long long) (i + 1));
+        out.push_back(path.substr(0, first) + num + "-of-" +
+                      path.substr(tail_begin, tail_end - tail_begin) + tail);
+    }
+    return out;
+}
+
+void File::add_shard(const std::string & path, const bool primary) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         fail("cannot open " + path);
@@ -202,44 +278,68 @@ File::File(const std::string & path) {
         ::close(fd);
         fail("fstat failed for " + path);
     }
-    size_ = (size_t) st.st_size;
-    void * map = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    const size_t size = (size_t) st.st_size;
+    void * map = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (map == MAP_FAILED) {
         ::close(fd);
         fail("mmap failed for " + path);
     }
-    fd_ = fd;
-    base_ = static_cast<const uint8_t *>(map);
+    const auto * base = static_cast<const uint8_t *>(map);
+    Shard shard;
+    shard.base = base;
+    shard.size = size;
+    shard.fd = fd;
+    // `int_array` and the .omph checks below read through base_ and size_
+    if (primary) {
+        base_ = base;
+        size_ = size;
+        fd_ = fd;
+    }
     // The destructor does not run when the constructor throws: unmap here.
     try {
-        Cursor c{base_, base_ + size_};
+        Cursor c{base, base + size};
         const uint32_t magic = c.u32();
         if (magic != kMagic && magic != kOmphMagic) {
             fail("bad magic (not a GGUF or .omph file)");
         }
-        omph_ = magic == kOmphMagic;
-        version_ = c.u32();
-        if (version_ != 3) {
-            fail("unsupported GGUF version " + std::to_string(version_));
+        const bool omph = magic == kOmphMagic;
+        const uint32_t version = c.u32();
+        if (version != 3) {
+            fail("unsupported GGUF version " + std::to_string(version));
+        }
+        if (primary) {
+            omph_ = omph;
+            version_ = version;
+        } else if (omph) {
+            fail("split .omph files are not supported");
         }
         const uint64_t tensor_count = c.u64();
         const uint64_t kv_count = c.u64();
 
-        kv_begin_ = (uint64_t) (c.p - base_);
-        kv_.reserve(std::min<uint64_t>(kv_count, 4096));
+        const uint64_t kv_begin = (uint64_t) (c.p - base);
+        if (primary) {
+            kv_begin_ = kv_begin;
+            kv_.reserve(std::min<uint64_t>(kv_count, 4096));
+        }
         for (uint64_t i = 0; i < kv_count; ++i) {
             std::string key = c.str();
             const ValueType t = (ValueType) c.u32();
-            kv_index_.emplace(key, kv_.size());
-            Value v = read_value(c, t);
-            if (v.type == ValueType::ARRAY) {
-                v.array_offset -= (uint64_t) (uintptr_t) base_;
+            if (primary) {
+                kv_index_.emplace(key, kv_.size());
+                Value v = read_value(c, t);
+                if (v.type == ValueType::ARRAY) {
+                    v.array_offset -= (uint64_t) (uintptr_t) base;
+                }
+                kv_.emplace_back(std::move(key), std::move(v));
+            } else {
+                skip_value(c, t);
             }
-            kv_.emplace_back(std::move(key), std::move(v));
+        }
+        if (primary) {
+            kv_end_ = (uint64_t) (c.p - base);
         }
 
-        kv_end_ = (uint64_t) (c.p - base_);
-        tensors_.reserve(std::min<uint64_t>(tensor_count, 4096));
+        tensors_.reserve(tensors_.size() + std::min<uint64_t>(tensor_count, 4096));
         for (uint64_t i = 0; i < tensor_count; ++i) {
             TensorInfo ti;
             ti.name = c.str();
@@ -255,11 +355,12 @@ File::File(const std::string & path) {
             ti.offset = c.u64();
             ti.nbytes = type_nbytes(ti.type, ti.ne);
             ti.stored = ti.nbytes;
+            ti.shard = (uint32_t) shards_.size();
             tensor_index_.emplace(ti.name, tensors_.size());
             tensors_.push_back(std::move(ti));
         }
 
-        if (omph_) {
+        if (primary && omph_) {
             // every tensor's layout and stored size, in table order
             uint64_t fv = 0;
             const Value * ver = find("omph.format_version");
@@ -290,15 +391,19 @@ File::File(const std::string & path) {
                 alignment = v;
             }
         }
-        const uint64_t offset = (uint64_t) (c.p - base_);
-        data_offset_ = (offset + alignment - 1) / alignment * alignment;
-        if (data_offset_ > size_) {
+        const uint64_t offset = (uint64_t) (c.p - base);
+        shard.data_offset = (offset + alignment - 1) / alignment * alignment;
+        if (shard.data_offset > size) {
             fail("data section starts beyond the end of the file");
         }
-        // Every tensor must have a known type and lie inside the mapping: a
+        // Every tensor must have a known type and lie inside its shard: a
         // truncated file would otherwise fault at upload instead of failing here.
-        const uint64_t data_bytes = size_ - data_offset_;
-        for (const TensorInfo & t : tensors_) {
+        const uint64_t data_bytes = size - shard.data_offset;
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            const TensorInfo & t = tensors_[i];
+            if (t.shard != shards_.size()) {
+                continue;  // an earlier shard's tensor
+            }
             if (type_info(t.type) == nullptr) {
                 fail("unknown type " + std::to_string(t.type) + " for tensor " + t.name);
             }
@@ -309,31 +414,80 @@ File::File(const std::string & path) {
                 fail("data of tensor " + t.name + " extends beyond the end of the file");
             }
         }
+        shards_.push_back(shard);
+        if (primary) {
+            data_offset_ = shard.data_offset;
+        }
     } catch (...) {
-        ::munmap(map, size_);
-        ::close(fd_);
-        base_ = nullptr;
+        ::munmap(map, size);
+        ::close(fd);
+        if (primary) {
+            base_ = nullptr;
+            size_ = 0;
+            fd_ = -1;
+        }
         throw;
     }
 }
 
-File::~File() {
-    if (base_ != nullptr) {
-        ::munmap(const_cast<uint8_t *>(base_), size_);
-    }
-    if (fd_ >= 0) {
-        ::close(fd_);
+File::File(const std::string & path) {
+    add_shard(path, true);
+    // A split GGUF names its own shard; open the rest (#573). The metadata of
+    // shard 0 is the model's, the tensors are spread over all of them.
+    if (!omph_) {
+        uint64_t count = 1;
+        uint64_t no = 0;
+        if (const Value * v = find("split.count")) {
+            (void) v->as_u64(count);
+        }
+        if (const Value * v = find("split.no")) {
+            (void) v->as_u64(no);
+        }
+        if (count > 1) {
+            if (no >= count) {
+                fail("split.no is outside split.count");
+            }
+            const std::vector<std::string> paths = split_paths(path, count);
+            for (uint64_t i = 0; i < count; ++i) {
+                if (i != no) {
+                    add_shard(paths[(size_t) i], false);
+                }
+            }
+        }
     }
 }
 
+File::~File() {
+    for (const Shard & s : shards_) {
+        if (s.base != nullptr) {
+            ::munmap(const_cast<uint8_t *>(s.base), s.size);
+        }
+        if (s.fd >= 0) {
+            ::close(s.fd);
+        }
+    }
+}
+
+const uint8_t * File::tensor_data(const TensorInfo & t) const {
+    if (t.shard >= shards_.size()) {
+        fail("tensor " + t.name + " names an unknown shard");
+    }
+    const Shard & s = shards_[t.shard];
+    return s.base + s.data_offset + t.offset;
+}
+
 void File::read_data(const TensorInfo & t, const uint64_t from, void * dst, size_t n) const {
+    if (t.shard >= shards_.size()) {
+        fail("tensor " + t.name + " names an unknown shard");
+    }
+    const Shard & s = shards_[t.shard];
     auto * d = static_cast<uint8_t *>(dst);
-    uint64_t at = data_offset_ + t.offset + from;
-    if (at + n > size_) {
+    uint64_t at = s.data_offset + t.offset + from;
+    if (at + n > s.size) {
         fail("read past the end of the file: " + t.name);
     }
     while (n > 0) {
-        const ssize_t r = ::pread(fd_, d, n, (off_t) at);
+        const ssize_t r = ::pread(s.fd, d, n, (off_t) at);
         if (r < 0 && errno == EINTR) {
             continue;
         }
