@@ -1,0 +1,85 @@
+# Qwen4-35B-A3B (qwen4exp): first end-to-end numbers (#573)
+
+engine: feat/573-qwen4exp (`2f65838` plus the `OMPH_MTP_QSA` control; QSA 85227cd + the
+per-forward state fix 11b60a9, MTP 9bcd589, page-cache fix fecfccb, checkpoint/saved-conversation
+state 2f65838).
+RX 9060 XT 16 GB, desktop active, ROCm 7.16 (the `LD_PRELOAD` 32-byte malloc workaround,
+the runtime's first-launch vmovdqa fault).  llama.cpp reference: `8ebee8b`.
+
+Models (unsloth, 2 shards each):
+- UD-Q4_K_M, 22.04 GiB GGUF -> 32.77 GiB .omph, source
+  e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76.
+- UD-Q3_K_XL, 18.03 GiB GGUF -> 28.76 GiB .omph, source
+  3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967.
+
+Conditions: UD-Q4_K_M unless stated; greedy; `--gemv`; KV Q8 K / Q4 V with the 512-token FP16
+window (defaults); `--last-logits`; MTP `--draft-mtp 3`; prompts from `golden10k/tokens.txt`
+(12,429 tokens) and its first 512 / a 5-token English prompt.  Q4 wore the calibrated expert
+set (`Q4.omph.experts`, collected from one 100-token, one 512-token and one 12k-token run);
+without it the same cells are ~15 % slower at 12k (host expert reads 28 % -> 0.02 %).
+
+## Prefill (tokens/s, three warm runs; the PLE table pages cached)
+
+| prompt | wall | t/s |
+|---|---:|---:|
+| 512 | 393.7 / 394.2 / 396.4 ms | 1301 / 1298 / 1292 |
+| 12,429 | 11.20 s | 1110 |
+
+Cold PLE cache (the first prefill after a boot, the 11.5 GiB table not yet read): 12,429 tokens
+12.2 s = 1017 t/s.  The 512-token prompt is part of the 12k one, so its table rows are warm.
+The 12k run pools every indexer layer's blocks now (the pre-fix number, 10.4 s, skipped ten
+of the eleven layers).
+
+## Decode (ms per generated token, plain / MTP K=3)
+
+| context | plain | MTP | MTP steps, drafts kept |
+|---|---:|---:|---|
+| 5 tokens | 18.0 | **10.77** (93 t/s) | 34 steps, 65 / 102 |
+| 512 | 18.2 | **12.00** (83 t/s) | 11 steps, 22 / 33 |
+| 12,429 | 23.2-24.1 | 24.82 (40 t/s) | 4 steps, 5 / 12 |
+
+The MTP layer's own indexer (`OMPH_MTP_QSA=1`, a separate pooled state over the MTP input,
+selection and mask, the same kernels) was tried and **not adopted**: at 12,429 tokens it gives
+30.6 ms/token and 4 / 15 drafts against 24.8 and 5 / 12 for the dense drafter; at <= 512 tokens
+all blocks are selected, so it only adds the indexer work.  Its output is still identical to
+plain greedy (the trunk verifies the drafts).  The switch is kept as the control.
+
+MTP output is token-for-token identical to plain greedy in every cell (also 100 tokens at the
+short prompt and 8 at 12k, the latter with partial acceptance exercising the QSA rollback).
+At 12k the drafter's dense windowed attention is weaker than the trunk's QSA (the reference
+runs the indexer on the MTP layer too) and MTP is a slight loss; at short and 512 contexts it
+is 1.4-1.5x.
+
+## Memory
+
+- UD-Q4_K_M at a 12,429-token context: 15,608 MiB VRAM after load (16,304 total), 14.48 GiB
+  weights in device memory, 9.02 GiB of experts pinned in host memory, 160-166 of 256 experts
+  per layer resident.  UD-Q3_K_XL: 15,380 MiB, 14.66 GiB device, 4.52 GiB host, 211 / 256.
+- The .omph is 32.8 GiB on a 31 GiB machine: weight pages are dropped as they are read
+  (read_data `drop`); the PLE table keeps its pages (POSIX_FADV_RANDOM, no 128 KiB
+  readahead per 72-byte row).
+
+## Correctness references
+
+- UD-Q4_K_M: 5-token prompt KL 0.0116 / top-1 100 %; 52 tokens KL 0.0082 / 98.1 % (one 0.001
+  margin tie); 12,429 tokens (QSA active) KL **0.001135** / top-1 100 % (last row, llama.cpp
+  `dump_tensors` on the same tokens).  The earlier 0.0151 was the QSA state bug (11b60a9).
+- UD-Q3_K_XL: 52 tokens KL 0.0060 / top-1 100 %; short decode 19.3 ms plain, 15.23 MTP.
+- Tokenizer: 85 x 2 cases, 207,875 tokens, 0 differences.  Qwen4 chat template: 27 requests,
+  0 byte mismatches, 18 token-id comparisons.
+
+## llama.cpp HIP baseline (same model, same card)
+
+`llama-bench -ngl 99 -ncmoe 16 -t 6 -p 512 -n 128 -r 3 -fa on` (16 layers' experts on CPU, the
+minimum that fits 16 GB; 8ebee8b): **pp512 174.3 +- 84.8 t/s, tg128 30.1 +- 2.6 t/s** (33 ms).
+The engine's experts are pinned host memory read over PCIe, so its prefill keeps using the GPU
+(1190 t/s at 12k against 174 at 512 here); decode 18-24 ms plain, 10.8-18.6 ms MTP.
+
+## Saved conversations
+
+The QSA pooled/raw state and the PLE conv history now ride in the sequence checkpoints and the
+saved-conversation blob (`2f65838`).  `tools/check_conversations.py` on UD-Q4_K_M with MTP,
+thinking off and on: turn 2 restored 4878 / 4813 prompt tokens and answered identically; a
+rewritten history keeping the system resumed 4217 tokens and answered identically to the cold
+prefill; the negative control (divergence inside the first message) restarted the caches and
+still matched.

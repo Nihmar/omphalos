@@ -4,6 +4,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+
 namespace omph::kernels {
 namespace {
 
@@ -311,6 +313,376 @@ bool q8_roundtrip_f16(const void * x, void * out, const int64_t rows, const int6
     const long long n_blocks = rows * k / block;
     q8_roundtrip_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, stream>>>(
         reinterpret_cast<const __half *>(x), reinterpret_cast<__half *>(out), n_blocks, block);
+    return hipGetLastError() == hipSuccess;
+}
+
+// --- qwen4exp (#573) ---
+
+namespace {
+
+// One block per (token, stream): the rms over `ne` values and the gamma.
+__global__ void hc_norm_kernel(const float * __restrict__ x, const float * __restrict__ w,
+                               float * __restrict__ out, const long long ne, const long long hc,
+                               const float eps) {
+    extern __shared__ float sdata[];
+    const long long row = blockIdx.x;
+    const long long stream = row % hc;
+    const float * xr = x + row * ne;
+    float * yr = out + row * ne;
+    const float * wr = w + stream * ne;
+
+    float acc = 0.0f;
+    for (long long i = threadIdx.x; i < ne; i += blockDim.x) {
+        acc += xr[i] * xr[i];
+    }
+    sdata[threadIdx.x] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if ((int) threadIdx.x < stride) {
+            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(sdata[0] / (float) ne + eps);
+    for (long long i = threadIdx.x; i < ne; i += blockDim.x) {
+        yr[i] = xr[i] * inv * wr[i];
+    }
+}
+
+__global__ void hc_gated_mean_kernel(const float * __restrict__ x, const float * __restrict__ gate,
+                                     float * __restrict__ out, const long long ne, const long long hc) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long t = blockIdx.y;
+    for (long long d = i; d < ne; d += (long long) blockDim.x * gridDim.x) {
+        float acc = 0.0f;
+        for (long long s = 0; s < hc; ++s) {
+            const long long k = (t * hc + s) * ne + d;
+            acc += x[k] / (1.0f + expf(-gate[k]));
+        }
+        out[t * ne + d] = acc / (float) hc;
+    }
+}
+
+__global__ void hc_combine_kernel(float * __restrict__ res, const float * __restrict__ blk,
+                                  const float * __restrict__ inject, const long long ne,
+                                  const long long hc) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long t = blockIdx.y;
+    for (long long d = i; d < ne; d += (long long) blockDim.x * gridDim.x) {
+        const float b = blk[t * ne + d];
+        for (long long s = 0; s < hc; ++s) {
+            const float w = 2.0f / (1.0f + expf(-inject[t * hc + s]));
+            res[(t * hc + s) * ne + d] += b * w;
+        }
+    }
+}
+
+__global__ void ple_gate_kernel(const float * __restrict__ s, float * __restrict__ gate,
+                                const long long n) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = s[i];
+        const float mag = sqrtf(fmaxf(fabsf(v), 1e-6f));
+        const float sign = v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f);
+        gate[i] = 1.0f / (1.0f + expf(-sign * mag));
+    }
+}
+
+__global__ void ple_conv_add_kernel(const float * __restrict__ padded, const float * __restrict__ w,
+                                    const float * __restrict__ hidden, const float * __restrict__ gated,
+                                    float * __restrict__ out, const long long hist,
+                                    const long long channels, const int kern, const int dil) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long t = blockIdx.y;
+    for (long long c = i; c < channels; c += (long long) blockDim.x * gridDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < kern; ++k) {
+            const long long row = hist + t - (long long) (kern - 1 - k) * dil;
+            // the GGUF kernel is [kern, 1, channels]: tap k of channel c is
+            // at c*kern + k (llama.cpp's im2col layout, #573)
+            acc += w[c * (long long) kern + k] * padded[row * channels + c];
+        }
+        const float silu = acc / (1.0f + expf(-acc));
+        const long long o = t * channels + c;
+        out[o] = hidden[o] + gated[o] + silu;
+    }
+}
+
+} // namespace
+
+bool hc_norm(const float * x, const float * w, float * out, const int64_t tokens, const int64_t ne,
+             const int64_t hc, const float eps, hipStream_t stream) {
+    if (x == nullptr || w == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+        return false;
+    }
+    hc_norm_kernel<<<(unsigned) (tokens * hc), kBlock, kBlock * sizeof(float), stream>>>(
+        x, w, out, (long long) ne, (long long) hc, eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool hc_gated_mean(const float * x, const float * gate, float * out, const int64_t tokens,
+                   const int64_t ne, const int64_t hc, hipStream_t stream) {
+    if (x == nullptr || gate == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+        return false;
+    }
+    const unsigned gx = (unsigned) std::min<int64_t>((ne + kBlock - 1) / kBlock, 64);
+    const dim3 grid(gx, (unsigned) tokens);
+    hc_gated_mean_kernel<<<grid, kBlock, 0, stream>>>(x, gate, out, (long long) ne,
+                                                      (long long) hc);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool hc_combine(float * res, const float * blk, const float * inject, const int64_t tokens,
+                const int64_t ne, const int64_t hc, hipStream_t stream) {
+    if (res == nullptr || blk == nullptr || inject == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+        return false;
+    }
+    const unsigned gx = (unsigned) std::min<int64_t>((ne + kBlock - 1) / kBlock, 64);
+    const dim3 grid(gx, (unsigned) tokens);
+    hc_combine_kernel<<<grid, kBlock, 0, stream>>>(res, blk, inject, (long long) ne,
+                                                   (long long) hc);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool ple_gate(const float * s, float * gate, const int64_t n, hipStream_t stream) {
+    if (s == nullptr || gate == nullptr || n <= 0) {
+        return false;
+    }
+    ple_gate_kernel<<<(unsigned) ((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(s, gate,
+                                                                                  (long long) n);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool ple_conv_add(const float * padded, const float * w, const float * hidden,
+                  const float * gated, float * out, const int64_t tokens, const int64_t hist,
+                  const int64_t channels, const int64_t kern, const int64_t dil,
+                  hipStream_t stream) {
+    if (padded == nullptr || w == nullptr || hidden == nullptr || gated == nullptr || out == nullptr ||
+        tokens <= 0 || hist <= 0 || channels <= 0 || kern <= 0 || dil <= 0) {
+        return false;
+    }
+    const unsigned gx = (unsigned) std::min<int64_t>((channels + kBlock - 1) / kBlock, 64);
+    const dim3 grid(gx, (unsigned) tokens);
+    ple_conv_add_kernel<<<grid, kBlock, 0, stream>>>(padded, w, hidden, gated, out,
+                                                     (long long) hist, (long long) channels,
+                                                     (int) kern, (int) dil);
+    return hipGetLastError() == hipSuccess;
+}
+
+// --- qwen4exp helpers ---
+
+namespace {
+
+__global__ void hc_broadcast_kernel(const float * __restrict__ x, float * __restrict__ out,
+                                    const long long ne, const long long hc) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long t = blockIdx.y;
+    for (long long d = i; d < ne; d += (long long) blockDim.x * gridDim.x) {
+        const float v = x[t * ne + d];
+        for (long long s = 0; s < hc; ++s) {
+            out[(t * hc + s) * ne + d] = v;
+        }
+    }
+}
+
+__global__ void scale_f32_kernel(const float * __restrict__ x, float * __restrict__ out,
+                                 const long long n, const float scale, const int silu) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i] * scale;
+        if (silu) {
+            v = v / (1.0f + expf(-v));
+        }
+        out[i] = v;
+    }
+}
+
+// One block per (token, stream): a reduction over ne.
+__global__ void hc_dot_kernel(const float * __restrict__ a, const float * __restrict__ b,
+                              float * __restrict__ out, const long long ne, const long long hc,
+                              const float scale) {
+    extern __shared__ float sdata[];
+    const long long row = blockIdx.x;  // t * hc + s
+    const float * ar = a + row * ne;
+    const float * br = b + row * ne;
+    float acc = 0.0f;
+    for (long long i = threadIdx.x; i < ne; i += blockDim.x) {
+        acc += ar[i] * br[i];
+    }
+    sdata[threadIdx.x] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if ((int) threadIdx.x < stride) {
+            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[row] = sdata[0] * scale;
+    }
+}
+
+__global__ void ple_broadcast_gate_kernel(const float * __restrict__ v,
+                                          const float * __restrict__ gate,
+                                          float * __restrict__ out, const long long ne,
+                                          const long long hc) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long t = blockIdx.y;
+    for (long long d = i; d < ne; d += (long long) blockDim.x * gridDim.x) {
+        const float value = v[t * ne + d];
+        for (long long s = 0; s < hc; ++s) {
+            out[(t * hc + s) * ne + d] = value * gate[t * hc + s];
+        }
+    }
+}
+
+} // namespace
+
+bool hc_broadcast(const float * x, float * out, const int64_t tokens, const int64_t ne,
+                  const int64_t hc, hipStream_t stream) {
+    if (x == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+        return false;
+    }
+    const unsigned gx = (unsigned) std::min<int64_t>((ne + kBlock - 1) / kBlock, 64);
+    const dim3 grid(gx, (unsigned) tokens);
+    hc_broadcast_kernel<<<grid, kBlock, 0, stream>>>(x, out, (long long) ne, (long long) hc);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool scale_f32(const float * x, float * out, const int64_t n, const float scale, const bool silu,
+               hipStream_t stream) {
+    if (x == nullptr || out == nullptr || n <= 0) {
+        return false;
+    }
+    scale_f32_kernel<<<(unsigned) ((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+        x, out, (long long) n, scale, silu ? 1 : 0);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool hc_dot(const float * a, const float * b, float * out, const int64_t tokens, const int64_t ne,
+            const int64_t hc, const float scale, hipStream_t stream) {
+    if (a == nullptr || b == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+        return false;
+    }
+    hc_dot_kernel<<<(unsigned) (tokens * hc), kBlock, kBlock * sizeof(float), stream>>>(
+        a, b, out, (long long) ne, (long long) hc, scale);
+    return hipGetLastError() == hipSuccess;
+}
+
+__global__ void hc_project_kernel(const float * __restrict__ w, const float * __restrict__ x,
+                                  float * __restrict__ out, const long long k, const long long hc,
+                                  const float scale) {
+    extern __shared__ float sdata[];
+    const long long row = blockIdx.x;
+    const long long t = blockIdx.y;
+    const float * wr = w + row * k;
+    const float * xr = x + t * k;
+    float acc = 0.0f;
+    for (long long i = threadIdx.x; i < k; i += blockDim.x) {
+        acc += wr[i] * xr[i];
+    }
+    sdata[threadIdx.x] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if ((int) threadIdx.x < stride) {
+            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[t * hc + row] = sdata[0] * scale;
+    }
+}
+
+bool hc_project(const float * w, const float * x, float * out, const int64_t tokens,
+                const int64_t hc_dim, const int64_t hc, hipStream_t stream) {
+    if (w == nullptr || x == nullptr || out == nullptr || tokens <= 0 || hc_dim <= 0 || hc <= 0) {
+        return false;
+    }
+    const dim3 grid((unsigned) hc, (unsigned) tokens);
+    hc_project_kernel<<<grid, kBlock, kBlock * sizeof(float), stream>>>(
+        w, x, out, (long long) hc_dim, (long long) hc, 1.0f / (float) hc);
+    return hipGetLastError() == hipSuccess;
+}
+
+__global__ void qwen4_eh_input_kernel(const float * __restrict__ embed, const float * __restrict__ h,
+                                      const float * __restrict__ enorm, const float * __restrict__ hnorm,
+                                      __half * __restrict__ cat, const long long ne, const long long hc,
+                                      const float eps) {
+    __shared__ float red[2][8];
+    const long long t = blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    float se = 0.0f;
+    float sh = 0.0f;
+    const long long hn = ne * hc;
+    for (long long i = tid; i < ne; i += blockDim.x) {
+        const float e = embed[t * ne + i];
+        se += e * e;
+        const float hv = h[t * hn + i];
+        sh += hv * hv;
+    }
+    for (long long i = ne + tid; i < hn; i += blockDim.x) {
+        const float hv = h[t * hn + i];
+        sh += hv * hv;
+    }
+    // block reduction of both sums
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        se += __shfl_xor(se, off);
+        sh += __shfl_xor(sh, off);
+    }
+    if (lane == 0) {
+        red[0][wave] = se;
+        red[1][wave] = sh;
+    }
+    __syncthreads();
+    float te = 0.0f;
+    float th = 0.0f;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) {
+        te += red[0][i];
+        th += red[1][i];
+    }
+    const float inv_e = rsqrtf(te / (float) ne + eps);
+    const float inv_h = rsqrtf(th / (float) hn + eps);
+    __half * row = cat + t * hc * 2 * ne;
+    for (long long i = tid; i < ne; i += blockDim.x) {
+        const float e = embed[t * ne + i] * inv_e * enorm[i];
+        for (long long s = 0; s < hc; ++s) {
+            row[(s * 2) * ne + i] = __float2half(e);
+        }
+    }
+    for (long long i = tid; i < hn; i += blockDim.x) {
+        const long long s = i / ne;
+        const long long d = i - s * ne;
+        const float hv = h[t * hn + i] * inv_h * hnorm[i];
+        row[(s * 2 + 1) * ne + d] = __float2half(hv);
+    }
+}
+
+bool qwen4_eh_input(const float * embed, const float * h, const float * enorm,
+                    const float * hnorm, void * cat_f16, const int64_t tokens, const int64_t ne,
+                    const int64_t hc, const float eps, hipStream_t stream) {
+    if (embed == nullptr || h == nullptr || enorm == nullptr || hnorm == nullptr ||
+        cat_f16 == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+        return false;
+    }
+    qwen4_eh_input_kernel<<<(unsigned) tokens, 256, 0, stream>>>(
+        embed, h, enorm, hnorm, reinterpret_cast<__half *>(cat_f16), (long long) ne, (long long) hc,
+        eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool ple_broadcast_gate(const float * v, const float * gate, float * out, const int64_t tokens,
+                        const int64_t ne, const int64_t hc, hipStream_t stream) {
+    if (v == nullptr || gate == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+        return false;
+    }
+    const unsigned gx = (unsigned) std::min<int64_t>((ne + kBlock - 1) / kBlock, 64);
+    const dim3 grid(gx, (unsigned) tokens);
+    ple_broadcast_gate_kernel<<<grid, kBlock, 0, stream>>>(v, gate, out, (long long) ne,
+                                                           (long long) hc);
     return hipGetLastError() == hipSuccess;
 }
 

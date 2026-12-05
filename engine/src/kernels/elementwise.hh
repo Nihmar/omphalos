@@ -53,4 +53,72 @@ bool swiglu_f16(const float * x, const float * y, void * out_f16, int64_t n, hip
 // q8_1), and back to f16: the activations an int8 GEMM would see (#213).
 bool q8_roundtrip_f16(const void * x, void * out, int64_t rows, int64_t k, int block, hipStream_t stream);
 
+// --- qwen4exp (#573) ---
+
+// Hyper-connections keep `hc` residual streams of `ne` values per token.
+// The mix's normalized input: out[t, s*ne + d] = x[t, s*ne + d] * rsqrt(mean
+// over d of x^2 + eps) * w[s*ne + d] (w is the [ne, hc] gamma the converter
+// wrote as one vector, stream-major per token like x).
+bool hc_norm(const float * x, const float * w, float * out, int64_t tokens, int64_t ne,
+             int64_t hc, float eps, hipStream_t stream);
+
+// The mixed stream: out[t*ne + d] = (1/hc) * sum over s of
+// x[t, s*ne + d] * sigmoid(gate[t, s*ne + d]).
+bool hc_gated_mean(const float * x, const float * gate, float * out, int64_t tokens, int64_t ne,
+                   int64_t hc, hipStream_t stream);
+
+// The block output back into every stream: res[t, s*ne + d] +=
+// blk[t*ne + d] * 2 * sigmoid(inject[t*hc + s]) (2*sigmoid centres the weights
+// on 1, so a zero injection is a plain residual add).
+bool hc_combine(float * res, const float * blk, const float * inject, int64_t tokens, int64_t ne,
+                int64_t hc, hipStream_t stream);
+
+// The per-layer embedding's gate: gate[i] = sigmoid(sign(s[i]) *
+// sqrt(clamp(|s[i]|, 1e-6, inf))) - the reference's signed square root.
+bool ple_gate(const float * s, float * gate, int64_t n, hipStream_t stream);
+
+// The per-layer embedding's dilated depthwise causal conv, its silu, and the
+// three-way add: out[t, c] = hidden[t, c] + gated[t, c] + silu(sum over k of
+// w[k, c] * padded[t + hist - (kern-1-k)*dil, c]). `padded` holds the conv
+// history's `hist` rows followed by this forward's `tokens` rows, each
+// `channels` f32; `w` is the [kern, channels] kernel.
+bool ple_conv_add(const float * padded, const float * w, const float * hidden,
+                  const float * gated, float * out, int64_t tokens, int64_t hist,
+                  int64_t channels, int64_t kern, int64_t dil, hipStream_t stream);
+
+// --- qwen4exp helpers ---
+
+// out[t, s*ne + d] = x[t*ne + d] for every stream: the embedding replicated
+// into the hyper-connection residual.
+bool hc_broadcast(const float * x, float * out, int64_t tokens, int64_t ne, int64_t hc,
+                  hipStream_t stream);
+
+// out[i] = x[i] * scale, then (silu) out = v / (1 + exp(-v)) when `silu`.
+bool scale_f32(const float * x, float * out, int64_t n, float scale, bool silu,
+               hipStream_t stream);
+
+// out[t*hc + s] = scale * sum over d of a[t, s*ne + d] * b[t, s*ne + d]: the
+// per-stream dot of the per-layer embedding's key and query.
+bool hc_dot(const float * a, const float * b, float * out, int64_t tokens, int64_t ne,
+            int64_t hc, float scale, hipStream_t stream);
+
+// out[t, s*ne + d] = v[t*ne + d] * gate[t*hc + s]: the value broadcast over
+// the streams and gated.
+bool ple_broadcast_gate(const float * v, const float * gate, float * out, int64_t tokens,
+                        int64_t ne, int64_t hc, hipStream_t stream);
+
+// out[t*hc + s] = (1/hc) * sum over d of w[s*hc_dim + d] * x[t*hc_dim + d]:
+// the hyper-connection inject projection, f32 weights (the source's 4 rows are
+// too few for a tile GEMM).
+bool hc_project(const float * w, const float * x, float * out, int64_t tokens,
+                int64_t hc_dim, int64_t hc, hipStream_t stream);
+
+// The qwen4exp MTP block's eh_proj input (#573): per token, the token
+// embedding normed with `enorm` [ne] repeated over the hc streams, and the
+// trunk residual [hc*ne] normed once with `hnorm` [hc*ne] and split per
+// stream; both as f16 in cat, stream after stream, [e_norm; h_norm] each.
+bool qwen4_eh_input(const float * embed, const float * h, const float * enorm,
+                    const float * hnorm, void * cat_f16, int64_t tokens, int64_t ne, int64_t hc,
+                    float eps, hipStream_t stream);
+
 } // namespace omph::kernels

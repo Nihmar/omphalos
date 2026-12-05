@@ -102,6 +102,10 @@ struct KvCache {
     // the buffers start at position 0, as everywhere else). The FP16 ring is
     // indexed by the true position either way.
     int64_t kbase = 0;
+    // QSA (#573): per-query bitmap of selected `compress_ratio`-position blocks
+    // (bit p/4 of word (p/4)/64). Null: dense causal attention.
+    const uint64_t * qsa = nullptr;
+    int64_t qsa_stride = 0;  // 64-bit words per query
 };
 
 // Causal attention with GQA and the sigmoid output gate. q, gate, out:

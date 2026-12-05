@@ -69,10 +69,11 @@ struct TensorInfo {
     std::string name;
     std::vector<uint64_t> ne;   // ne[0] is the fastest / contiguous dimension
     uint32_t type = 0;          // ggml type id
-    uint64_t offset = 0;        // relative to the start of the data section
+    uint64_t offset = 0;        // relative to the start of the shard's data section
     uint64_t nbytes = 0;        // computed from ne and type (the GGUF bytes)
     uint32_t layout = kLayoutGguf;  // .omph: how the stored bytes are laid out
     uint64_t stored = 0;        // bytes in the file: nbytes, or the layout's size
+    uint32_t shard = 0;         // split GGUF: which shard holds the bytes
 };
 
 class File {
@@ -102,9 +103,8 @@ public:
     uint64_t data_offset() const { return data_offset_; }
     size_t size() const { return size_; }
     const uint8_t * base() const { return base_; }
-    const uint8_t * tensor_data(const TensorInfo & t) const {
-        return base_ + data_offset_ + t.offset;
-    }
+    // Split GGUF (#573): a tensor's bytes may live in a later shard.
+    const uint8_t * tensor_data(const TensorInfo & t) const;
     // Drops the process's mapping of the tensor data (#512): a reader that
     // copied the weights out at load leaves the pages to the page cache, where
     // they are reclaimable, instead of mapped (~20 GiB for the second model,
@@ -115,10 +115,29 @@ public:
     // not through the mapping (#558): the pages land in the page cache only,
     // unmapped and reclaimable, so a load does not hold the whole file in its
     // RSS next to what it copies the data into. Throws on a short read.
-    void read_data(const TensorInfo & t, uint64_t from, void * dst, size_t n) const;
+    // `drop`: evict the pages just read (the weights are copied into pinned
+    // memory, so the page cache is pure overhead on a 32 GiB .omph; #573).
+    void read_data(const TensorInfo & t, uint64_t from, void * dst, size_t n,
+                   bool drop = false) const;
+    // Tell the kernel not to read ahead this tensor (#573): the per-layer
+    // embedding table is read a few 72-byte rows at a time, and the default
+    // readahead turned a 12k-token prefill into tens of GiB of page cache.
+    void advise_random(const TensorInfo & t) const;
 
 private:
-    const uint8_t * base_ = nullptr;
+    // A split GGUF keeps its tensor table and data per shard (#573). Shard 0
+    // is the file the caller named and the one whose metadata is authoritative.
+    struct Shard {
+        const uint8_t * base = nullptr;
+        size_t size = 0;
+        int fd = -1;  // kept open for read_data
+        uint64_t data_offset = 0;
+    };
+    void add_shard(const std::string & path, bool primary);
+    static std::vector<std::string> split_paths(const std::string & path, uint64_t count);
+
+    std::vector<Shard> shards_;
+    const uint8_t * base_ = nullptr;  // == shards_[0].base
     size_t size_ = 0;
     int fd_ = -1;  // kept open for read_data
     uint32_t version_ = 0;

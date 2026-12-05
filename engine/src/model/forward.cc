@@ -661,8 +661,113 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
         return false;
     }
 
-    if (!embed(toks.data(), T, in, static_cast<float *>(x_))) {
+    if (!embed(toks.data(), T, in, static_cast<float *>(h_.qwen4() ? cur_ : x_))) {
         return false;
+    }
+    if (h_.qwen4()) {
+        // the embedding becomes hc identical residual streams (#573)
+        if (!omph::kernels::hc_broadcast(static_cast<const float *>(cur_),
+                                         static_cast<float *>(x_), T, ne, h_.hc, nullptr)) {
+            return fail("hyper-connection init failed");
+        }
+        if (qsa_enabled_) {
+            qsa_fwd_pos0_ = qsa_raw_pos0_;
+            qsa_fwd_hist_ = qsa_hist_;
+        }
+        for (int64_t il = 0; il < h_.n_layer; ++il) {
+            const LayerWeights & L = layers_[(size_t) il];
+            if (h_.is_ple(il) && !ple_layer(L, T, start_pos, toks)) {
+                return false;
+            }
+            // x = res_hc + mix(attn(res_hc)) then + mix(ffn(res_hc))
+            if (env_.skip_blocks) {
+                continue;  // ablation only
+            }
+            timer_block_.start();
+            if (!hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, T,
+                        static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
+                !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
+                                                nullptr)) {
+                return fail("hyper-connection attn mix failed");
+            }
+            if (L.recurrent) {
+                qsa_cur_ = nullptr;
+                if (!gdn_layer(il, L, T)) return false;
+            } else if (!env_.skip_attn) {
+                if (qsa_enabled_ && L.index_q.t != nullptr) {
+                    if (!qsa_select(il, L, T, start_pos)) return false;
+                } else {
+                    qsa_cur_ = nullptr;
+                }
+                if (!attn_layer(il, L, T, start_pos)) return false;
+            }
+            timer_block_.stop(t_block_);
+            if (!hc_combine(T, static_cast<const float *>(blk_), static_cast<const float *>(hcinj_))) {
+                return false;
+            }
+            if (env_.skip_ffn) {
+                continue;
+            }
+            if (!hc_mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, T,
+                        static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
+                !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
+                                                nullptr)) {
+                return fail("hyper-connection ffn mix failed");
+            }
+            if (!moe_ffn(L, T)) {
+                return fail("moe ffn failed");
+            }
+            if (!hc_combine(T, static_cast<const float *>(cur_), static_cast<const float *>(hcinj_))) {
+                return false;
+            }
+            if (!trace_dir.empty()) {
+                std::vector<float> host((size_t) T * h_.hc * ne);
+                (void) hipMemcpy(host.data(), x_, host.size() * 4, hipMemcpyDeviceToHost);
+                write_f32(trace_dir + "/l_out-" + std::to_string(il) + ".f32", host);
+            }
+        }
+        if (qsa_enabled_) {
+            // the sequence's new end, once for every indexer layer
+            const int64_t qsa_end = start_pos + T;
+            qsa_raw_pos0_ = qsa_end / qsa_kpool_ * qsa_kpool_;
+            qsa_hist_ = qsa_end - qsa_raw_pos0_;
+        }
+        if (!moe_cache_log(T)) {
+            return false;
+        }
+        // MTP (#573): the trunk's final hyper-connection residual is the h the
+        // block pairs with the next tokens.
+        if (mtp_ && hipMemcpy(mtp_hlast_, x_, (size_t) T * h_.hc * ne * 4,
+                              hipMemcpyDeviceToDevice) != hipSuccess) {
+            return fail("mtp h failed");
+        }
+        if (mtp_ || dflash_on()) {
+            last_toks_ = toks;
+            last_pos0_ = start_pos;
+        }
+        if (want_logits) {
+            if (!lm_head(T, logits, greedy)) {
+                return false;
+            }
+            if (env_.check_finite && !check_logits_finite(T, logits)) {
+                return false;
+            }
+        } else {
+            logits.clear();
+            if (hipDeviceSynchronize() != hipSuccess) {
+                return fail("forward failed");
+            }
+        }
+        // A verification's tokens are filled at commit(), only those kept.
+        if (mtp_ && !verifying_ && !mtp_fill(T)) {
+            return false;
+        }
+        report_phases();
+        watch_step_end();
+        if (time_step) {
+            step_event(step_a, step_b);
+        }
+        return true;
     }
 
     // Set when the previous layer's final residual add already wrote this
@@ -819,11 +924,18 @@ bool Runner::lm_head(const int64_t T, std::vector<float> & logits, int32_t * gre
                      "lm_head: type %u takes the chunked f16 path (the fast paths are for Q4_K)\n",
                      head_.gemv->type);
     }
-    if (!omph::kernels::rms_norm(static_cast<const float *>(x_), out_norm_,
-                                 static_cast<float *>(cur_), T, ne, (float) h_.eps, 1.0f,
-                                 nullptr) ||
-        !omph::kernels::cast_f32_to_f16(static_cast<const float *>(cur_), h16_, T * ne,
-                                        nullptr)) {
+    if (h_.qwen4()) {
+        // the final hyper-connection mix *is* the output norm (#573)
+        if (!hc_head_mix(T, static_cast<float *>(cur_)) ||
+            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(cur_), h16_, T * ne,
+                                            nullptr)) {
+            return fail("output head failed");
+        }
+    } else if (!omph::kernels::rms_norm(static_cast<const float *>(x_), out_norm_,
+                                        static_cast<float *>(cur_), T, ne, (float) h_.eps, 1.0f,
+                                        nullptr) ||
+               !omph::kernels::cast_f32_to_f16(static_cast<const float *>(cur_), h16_, T * ne,
+                                               nullptr)) {
         return fail("output_norm failed");
     }
     // Decode: the fused GEMV, and on the greedy path only the argmax comes back.

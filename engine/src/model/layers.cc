@@ -197,6 +197,8 @@ bool Runner::gdn_layer(const int64_t il, const LayerWeights & L, const int64_t T
     step.conv_new = conv_new;
     step.w_beta = L.w_beta;
     step.w_alpha = L.w_alpha;
+    // qwen4exp's gated norm is sigmoid(z), not silu (#573)
+    step.z_sigmoid = h_.qwen4();
     if (L.ssm_ab_f32) {
         // qwen35moe stores the two projections as f32 (#493)
         step.w_beta_f32 = reinterpret_cast<const float *>(L.w_beta);
@@ -521,6 +523,10 @@ bool Runner::attn_impl(const KvView & kv_in, const int64_t pos0, const int64_t T
     const auto attend = [&](const omph::kernels::KvCache & kv, const bool q8) {
         for (int64_t t0 = 0; t0 < T; t0 += group) {
             const int64_t n = std::min(group, T - t0);
+            // QSA (#573): this group's rows of the layer's selection mask
+            omph::kernels::KvCache kvq = kv;
+            kvq.qsa = qsa_cur_ != nullptr ? qsa_cur_ + t0 * qsa_cur_stride_ : nullptr;
+            kvq.qsa_stride = qsa_cur_stride_;
             // #409 step 2/3: with the split groups on (or the streaming working
             // set), a call stages each group of key splits and merges at the end.
             // The MTP block (layer < 0) keeps its whole windowed cache and its
@@ -528,18 +534,18 @@ bool Runner::attn_impl(const KvView & kv_in, const int64_t pos0, const int64_t T
             const bool grouped = kv_groups_ > 1 && kv_in.layer >= 0 &&
                                  n <= omph::kernels::kAttentionDecTokens;
             const bool ok = grouped
-                                ? attn_splits_staged(kv, kv_in.layer, q8, t0, n, pos0 + t0 + n, pos0,
+                                ? attn_splits_staged(kvq, kv_in.layer, q8, t0, n, pos0 + t0 + n, pos0,
                                                      scale)
                                 : fa_short
                                 ? omph::kernels::attention_gqa_range(
-                                      static_cast<const float *>(q_) + t0 * qrow, kv,
+                                      static_cast<const float *>(q_) + t0 * qrow, kvq,
                                       static_cast<const float *>(gate_) + t0 * qrow, nullptr, n,
                                       pos0 + t0 + n, h_.n_head, h_.n_head_kv, h_.head_dim, scale, q8,
                                       attn_work_, attn_work_bytes_, nullptr,
                                       static_cast<__half *>(ffn16_) + t0 * qrow, false, key_chunk_,
                                       !env_.attn_dec_scalar, 0, 0, true)
                                 : omph::kernels::attention_gqa(
-                                      static_cast<const float *>(q_) + t0 * qrow, kv,
+                                      static_cast<const float *>(q_) + t0 * qrow, kvq,
                                       static_cast<const float *>(gate_) + t0 * qrow, nullptr, n,
                                       pos0 + t0 + n, h_.n_head, h_.n_head_kv, h_.head_dim, scale, q8,
                                       attn_work_, attn_work_bytes_, nullptr,

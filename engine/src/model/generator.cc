@@ -219,11 +219,12 @@ bool Generator::valid(const Checkpoint & c) const {
 
 // Where to save checkpoints in toks[from..]: before <|im_start|> tokens (a
 // special token: the tokens before it do not depend on what follows), the
-// first and the last one -- the first message of the new part (a shared
-// system prompt, an edited message) and the generation prompt (a retried
-// answer, a history whose reasoning the client dropped). Only where the
-// prefill it saves is at least kMinSaved tokens: each cut costs one more pass
-// over the weights for the tokens after it, plus the copy (~150 ms, #158).
+// first two and the last one -- the start, the system/user boundary (a shared
+// or rewritten system prompt keeps it; the start itself is usually position
+// 0 and saves nothing) and the generation prompt (a retried answer, a history
+// whose reasoning the client dropped). Only where the prefill it saves is at
+// least kMinSaved tokens: each cut costs one more pass over the weights for
+// the tokens after it, plus the copy (~150 ms, #158).
 std::vector<int64_t> Generator::checkpoint_positions(const std::vector<int32_t> & toks, const int64_t from) const {
     constexpr int64_t kMinSaved = 512;
     std::vector<int64_t> cand;
@@ -233,7 +234,11 @@ std::vector<int64_t> Generator::checkpoint_positions(const std::vector<int32_t> 
     }
     std::vector<int64_t> cuts;
     int64_t base = from;  // where a restore of this prompt would start without these cuts
-    for (const int64_t p : {cand.empty() ? -1 : cand.front(), cand.empty() ? -1 : cand.back()}) {
+    std::vector<int64_t> probe;
+    if (!cand.empty()) probe.push_back(cand.front());
+    if (cand.size() > 1) probe.push_back(cand[1]);
+    if (cand.size() > 2) probe.push_back(cand.back());
+    for (const int64_t p : probe) {
         if (p > base && p - base >= kMinSaved && (cuts.empty() || cuts.back() != p)) {
             cuts.push_back(p);
             base = p;

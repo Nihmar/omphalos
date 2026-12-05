@@ -100,6 +100,27 @@ class Runner {
         const void * const * shexp_gu = nullptr;
         const float * ffn_gate_inp_shexp = nullptr;     // [n_embd]
         Mat ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
+        // --- qwen4exp (#573) ---
+        // Hyper-connections: `hc` residual streams, mixed through a low-rank
+        // pair. hc_attn_norm / hc_ffn_norm are the grouped gammas ([ne, hc]).
+        const float * hc_attn_norm = nullptr;
+        const float * hc_ffn_norm = nullptr;
+        Mat hc_attn_down, hc_attn_up;
+        Mat hc_ffn_down, hc_ffn_up;
+        // The inject rows (hc = 4) are dequantized to f32 at load: too few
+        // rows for the tile GEMMs (#573).
+        const float * hc_attn_inject = nullptr;
+        const float * hc_ffn_inject = nullptr;
+        // Per-layer embeddings (the layer in h_.ple_layers)
+        Mat ple_key, ple_value;
+        const float * ple_norm_key = nullptr;
+        const float * ple_norm_query = nullptr;
+        const float * ple_norm_conv = nullptr;
+        const float * ple_conv_w = nullptr;
+        // QSA indexer (the full-attention layers with a compress ratio)
+        Mat index_q, index_k;
+        const float * index_q_norm = nullptr;
+        const float * index_k_norm = nullptr;
     };
 
 public:
@@ -306,6 +327,58 @@ private:
 
     bool gdn_layer(const int64_t il, const LayerWeights & L, const int64_t T);
 
+    // --- qwen4exp (#573) ---
+    // One hyper-connection mix: xn = grouped_norm(res, gamma); lo = silu(down
+    // @ xn / hc); gate = up @ lo; mixed = mean over the streams of
+    // xn * sigmoid(gate); inj = inject @ xn / hc. `mixed` is T x ne, `inj` T x hc.
+    bool hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject,
+                const int64_t T, float * mixed, float * inj);
+    // res[t, s*ne + d] += blk[t*ne + d] * 2 * sigmoid(inj[t*hc + s]).
+    bool hc_combine(const int64_t T, const float * blk, const float * inj);
+    // The per-layer embedding of layer il: res_hc += gated + conv(gated).
+    bool ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0,
+                   const std::vector<int32_t> & toks);
+    // The final hyper-connection head (the output norm), into `mixed` (T x ne).
+    bool hc_head_mix(const int64_t T, float * mixed);
+    // The PLE table's rows for this forward, dequantized into ple_emb (T x
+    // n_heads*head_dim).
+    bool ple_gather(const std::vector<int32_t> & toks, int64_t T, int64_t pos0);
+    // The PLE conv history: reset at a new sequence, roll back after a
+    // verification (the padded buffer still holds its rows).
+    void ple_reset();
+    bool ple_commit(const int64_t accepted);
+
+    // --- QSA (#573) ---
+    // The layer's indexer: raw keys for this call, the newly completed blocks
+    // pooled (mean, norm, RoPE), the query scores and the top-k block mask the
+    // main attention then reads. Returns false on any kernel failure.
+    bool qsa_select(const int64_t il, const LayerWeights & L, const int64_t T, const int64_t pos0);
+    void qsa_reset();
+    // A verification's QSA state: back to the pre-verification one, then the
+    // accepted prefix re-pooled from its saved raw keys (#573).
+    bool qsa_commit(const int64_t accepted);
+    // The MTP block's own indexer (#573): same pooled/selected machinery, one
+    // layer and the MTP cache's full-window case (positions == rows).  It only
+    // shapes drafts; the trunk verification decides every token.
+    bool mtp_qsa_forward(const LayerWeights & L, int64_t T, int64_t pos0, bool select);
+    void mtp_qsa_reset();
+    bool mtp_qsa_ = false;
+    int64_t mtp_qsa_blocks_ = 0;
+    int64_t mtp_qsa_stride_ = 0;
+    void * mtp_qsa_pool_ = nullptr;
+    void * mtp_qsa_raw_ = nullptr;
+    void * mtp_qsa_q_ = nullptr;
+    void * mtp_qsa_scores_ = nullptr;
+    void * mtp_qsa_mask_ = nullptr;
+    int64_t mtp_qsa_raw_pos0_ = 0;
+    int64_t mtp_qsa_hist_ = 0;
+    const uint64_t * mtp_qsa_cur_ = nullptr;
+    int64_t mtp_qsa_cur_stride_ = 0;
+    void * mtp_qsa_bak_ = nullptr;  // (3 + kQsaSpecRows) x 128 f32: the draft start
+    bool mtp_qsa_bak_valid_ = false;
+    int64_t mtp_qsa_bak_pos0_ = 0;
+    int64_t mtp_qsa_bak_hist_ = 0;
+
     // The mixture-of-experts FFN (#493): the routed experts and the shared one,
     // accumulated into cur_ for all T tokens. The routed gate runs once per
     // call, the experts one at a time (their weights are contiguous slices of
@@ -488,6 +561,68 @@ private:
     std::vector<LayerWeights> layers_;  // resolved at load, by resolve_layers()
     Mat head_;
     const float * out_norm_ = nullptr;
+    // --- qwen4exp (#573) ---
+    // The final hyper-connection head replaces output_norm (there is none).
+    const float * hc_head_norm_ = nullptr;
+    Mat hc_head_down_, hc_head_up_;
+    // Hyper-connection scratch (the mix's lo / gate), allocated at load.
+    void * xn_ = nullptr;      // T x hc*ne: the grouped norm
+    void * hcg_ = nullptr;     // T x hc*ne: the up projection's gate
+    void * hclo_ = nullptr;    // T x hc_low_rank
+    void * hcinj_ = nullptr;   // T x hc
+    void * mixed_ = nullptr;   // T x ne: the mixed stream
+    // The per-layer embedding table stays in the file (10.7 GiB): one gather
+    // of n_heads rows per token, read on demand (page cache) and dequantized.
+    const omph::gguf::TensorInfo * ple_tb_ = nullptr;
+    int64_t ple_row_bytes_ = 0;
+    uint32_t ple_type_ = 0;
+    void * ple_host_ = nullptr;      // pinned: the gathered quantized rows
+    int64_t ple_cap_rows_ = 0;       // how many rows ple_host_ holds
+    std::vector<int32_t> ple_rows_;  // the table rows of this forward
+    void * hcx16_ = nullptr;         // T x hc*ne f16: the mix's input
+    void * ple_norm_ = nullptr;      // T x hc*ne: the conv input
+    // QSA (qwen4exp's full-attention layers): a pooled key per block of
+    // compress_ratio positions, the raw keys of the incomplete block, and the
+    // per-query selection mask (#573).
+    bool qsa_enabled_ = false;
+    int64_t qsa_layers_ = 0;
+    int64_t qsa_blocks_ = 0;         // pooled blocks the context can hold
+    int64_t qsa_stride_ = 0;         // 64-bit words of a mask row
+    std::vector<int64_t> qsa_slot_;  // layer -> its pooled region, -1: none
+    void * qsa_pool_ = nullptr;      // qsa_layers_ x qsa_blocks_ x 128 f32
+    void * qsa_raw_ = nullptr;       // (3 + T) x 128 f32: history + this call
+    void * qsa_q_ = nullptr;         // T x 4 x 128 f32: indexer queries
+    void * qsa_scores_ = nullptr;    // T x qsa_blocks_ f32
+    void * qsa_mask_ = nullptr;      // T x qsa_stride_ u64
+    int64_t qsa_raw_pos0_ = 0;       // position of qsa_raw_'s first row
+    int64_t qsa_hist_ = 0;           // its rows before this call's keys
+    // the state at the start of the forward: every layer's qsa_select reads
+    // the same positions; the sequence's end is committed once after the loop
+    int64_t qsa_fwd_pos0_ = 0;
+    int64_t qsa_fwd_hist_ = 0;
+    int64_t qsa_kpool_ = 0;
+    const uint64_t * qsa_cur_ = nullptr;  // the mask attention reads, this layer
+    int64_t qsa_cur_stride_ = 0;
+    // verification rollback: per layer the pre-verification history rows and
+    // the verification's raw keys, then the accepted prefix is re-pooled
+    static constexpr int64_t kQsaSpecRows = 32;
+    void * qsa_bak_ = nullptr;       // qsa_layers_ x (3 + kQsaSpecRows) x 128 f32
+    bool qsa_bak_valid_ = false;
+    int64_t qsa_bak_pre_pos0_ = 0;
+    int64_t qsa_bak_pre_hist_ = 0;
+    int64_t qsa_bak_t_ = 0;
+    void * ple_pad_ = nullptr;       // (hist + T) x hc*ne: the conv input + history
+    void * ple_state_ = nullptr;     // hist x hc*ne: the conv history (persistent)
+    int64_t ple_pad_rows_ = 0;       // the rows ple_pad_ holds
+    int64_t ple_hist_ = 0;           // the history rows = (conv_kernel - 1) * ngram
+    std::vector<int32_t> ple_prev_;  // the last n_gram-1 tokens, oldest first
+    int64_t ple_prev_pos_ = -1;      // the position after the last of them
+    bool ple_pending_ = false;       // a verification's PLE state awaits commit
+    std::vector<int32_t> ple_pending_toks_;
+    int64_t ple_pending_pos_ = 0;
+    int64_t ple_prev_token(const std::vector<int32_t> & toks, int64_t i, int64_t pos0,
+                           int64_t s) const;
+    bool ple_allocated_ = false;
     uint32_t embd_type_ = 0;
     int64_t embd_row_bytes_ = 0;
     Scratch scratch_;
@@ -509,7 +644,12 @@ private:
     Mat mtp_eh_;                // nextn.eh_proj: [enorm(embed); hnorm(h)] -> n_embd
     const float * mtp_enorm_ = nullptr;
     const float * mtp_hnorm_ = nullptr;
-    const float * mtp_head_norm_ = nullptr;
+    const float * mtp_head_norm_ = nullptr;  // qwen35's shared_head_norm
+    // qwen4exp's MTP head is a hyper-connection mix of its own (#573)
+    const float * mtp_head_gamma_ = nullptr;
+    Mat mtp_head_down_, mtp_head_up_;
+    void * mtp_cat_ = nullptr;  // the eh_proj input: hc * T rows of 2*n_embd f16
+    int64_t mtp_h_size() const { return h_.qwen4() ? h_.n_embd * h_.hc : h_.n_embd; }
     void * mtp_kq_ = nullptr;   // its own Q8/Q4 cache, no FP16 ring
     // The MTP cache as a window (#171): mtp_cap_ rows. The first kMtpSink rows
     // keep positions [0, kMtpSink) for good (the attention sinks: without them

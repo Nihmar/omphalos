@@ -198,9 +198,12 @@ Tokenizer::Tokenizer(const omph::gguf::File & file) {
     std::string_view model;
     std::string_view pre;
     if (!need(file, "tokenizer.ggml.model").as_str(model) || model != "gpt2" ||
-        !need(file, "tokenizer.ggml.pre").as_str(pre) || pre != "qwen35") {
-        throw std::runtime_error("tokenizer: only the gpt2 / qwen35 tokenizer is implemented");
+        !need(file, "tokenizer.ggml.pre").as_str(pre) || (pre != "qwen35" && pre != "qwen4")) {
+        throw std::runtime_error("tokenizer: only the gpt2 / qwen35 / qwen4 tokenizer is implemented");
     }
+    // qwen4 uses the qwen35 pre-tokenizer with llama.cpp's ignore_merges: a
+    // pre-tokenized word that is already a token skips the BPE merges (#573).
+    ignore_merges_ = pre == "qwen4";
     tokens_ = file.string_array("tokenizer.ggml.tokens");
     const std::vector<int64_t> types = file.int_array("tokenizer.ggml.token_type");
     if (types.size() != tokens_.size()) {
@@ -262,6 +265,18 @@ void Tokenizer::bpe(const std::string_view word, std::vector<int32_t> & out) con
     const size_t n = word.size();
     if (n == 0) {
         return;
+    }
+    if (ignore_merges_) {
+        // the byte-level form of the word, as the vocabulary stores it
+        std::string whole;
+        whole.reserve(n);
+        for (const char ch : word) {
+            whole += byte_sym_[(uint8_t) ch];
+        }
+        if (const auto it = ids_.find(whole); it != ids_.end()) {
+            out.push_back(it->second);
+            return;
+        }
     }
     struct Node {
         std::string s;

@@ -31,6 +31,7 @@ add_library(omphalos SHARED
     src/text/json.cc
     src/text/chat.cc
     src/text/chat_sharp.cc
+    src/text/chat_qwen4.cc
     src/runtime/context.cc
     src/runtime/engine_api.cc
     src/runtime/matmul.cc
@@ -39,6 +40,7 @@ add_library(omphalos SHARED
     src/model/runner.cc
     src/model/forward.cc
     src/model/layers.cc
+    src/model/qwen4.cc
     src/model/dispatch.cc
     src/model/mtp.cc
     src/model/dflash.cc
@@ -50,6 +52,7 @@ add_library(omphalos SHARED
     src/kernels/elementwise.hip
     src/kernels/attn.hip
     src/kernels/gdn.hip
+    src/kernels/qsa.hip
     src/kernels/gemv.hip
     src/kernels/moe.hip
     src/kernels/gemm.hip

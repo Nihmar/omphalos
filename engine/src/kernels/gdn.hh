@@ -49,6 +49,9 @@ struct GdnStep {
     float eps_l2 = 0.0f;               // the L2 norm's eps / s
     float l2_scale = 0.0f;             // 1 / sqrt(s), also the output scale
     float eps_norm = 0.0f;
+    // qwen4exp's gated norm uses sigmoid(z) instead of silu(z) (#573): the one
+    // numerical difference from Qwen3.5's delta net in the reference.
+    bool z_sigmoid = false;
     // Speculative verification (#122), all optional:
     __half * state_out = nullptr;       // the updated state goes here instead of `state`
     float * replay = nullptr;          // per token t: gdn_replay_floats(heads, n_kh) floats at

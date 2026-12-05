@@ -99,6 +99,11 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                    n.find(".ffn_down_exps.") != std::string::npos;
         };
         const auto aligned = [](const uint64_t bytes) { return ((size_t) bytes + 255) & ~(size_t) 255; };
+        // qwen4exp's per-layer embedding table: 10.7 GiB read a few rows at a
+        // time, never part of the weight image (#573).
+        const auto is_ple_table = [](const std::string & n) {
+            return n == "per_layer_token_embd.weight";
+        };
         // The residency plan: a MoE model whose experts do not fit keeps a
         // prefix of them in pinned host memory the kernels read over PCIe
         // (#495). OMPH_MOE_HOST_MIB sets the budget; the default is what it
@@ -109,7 +114,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
             int64_t total_bytes = 0;
             int64_t expert_bytes = 0;
             for (const auto & [f, tp] : all) {
-                if (f != &file_ || !in_stack(tp->name)) {
+                if (f != &file_ || !in_stack(tp->name) || is_ple_table(tp->name)) {
                     continue;
                 }
                 total_bytes += (int64_t) aligned(tp->stored);
@@ -161,6 +166,21 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     }
                     ctx_bytes += (int64_t) omph::kernels::attention_gqa_work_bytes(
                         T, h_.n_head, h_.n_head_kv, h_.head_dim, kvcap, omph::kernels::attention_key_chunk(kvcap));
+                if (h_.qwen4()) {
+                    // QSA (#573): the pooled keys of every full-attention
+                    // layer, the per-call raw keys / queries / scores and the
+                    // selection masks.
+                    int64_t n_qsa = 0;
+                    for (int64_t il = 0; il < h_.n_layer; ++il) {
+                        if (h_.compress_ratio.size() > (size_t) il && h_.compress_ratio[(size_t) il] > 0) {
+                            ++n_qsa;
+                        }
+                    }
+                    const int64_t blocks = (kvcap + 3) / 4 + 1;
+                    const int64_t words = (blocks + 63) / 64;
+                    ctx_bytes += n_qsa * blocks * 128 * 4 + (T + 3) * 128 * 4 +
+                                 T * h_.indexer_n_head * 128 * 4 + T * blocks * 4 + T * words * 8;
+                }
                 }
                 // The chunk-sized allocations past a 512 chunk, which the margin
                 // was measured with (#525: --chunk 2048 at 160k filled the card
@@ -227,7 +247,18 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     throw std::runtime_error("token_embd.weight is not stored in the GGUF layout");
                 }
                 embd_host_ = mem_.host((size_t) t.nbytes, "cannot allocate the host embedding");
-                file_.read_data(t, 0, embd_host_, (size_t) t.nbytes);
+                file_.read_data(t, 0, embd_host_, (size_t) t.nbytes, true);
+                continue;
+            }
+            if (f == &file_ && is_ple_table(t.name)) {
+                // read on demand (see ple_gather): its row bytes are the GGUF's
+                if (t.layout != omph::gguf::kLayoutGguf || t.ne.size() != 2) {
+                    throw std::runtime_error("per_layer_token_embd.weight is not a 2-D GGUF tensor");
+                }
+                ple_tb_ = &t;
+                ple_type_ = t.type;
+                ple_row_bytes_ = (int64_t) (t.nbytes / t.ne[1]);
+                file_.advise_random(t);
                 continue;
             }
             if (t.layout == omph::gguf::kLayoutGguf && (t.type == 2 || t.type == 8 || t.type == 11 || t.type == 13)) {
@@ -331,13 +362,13 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         // copies into and the file's pages stay reclaimable page cache
         const auto read = [](const Place & p, uint8_t * dst, size_t from, size_t n) {
             if (p.experts.empty()) {
-                p.f->read_data(*p.t, p.src + from, dst, n);
+                p.f->read_data(*p.t, p.src + from, dst, n, true);
                 return;
             }
             while (n > 0) {
                 const size_t o = from % p.pe;
                 const size_t m = std::min(n, p.pe - o);
-                p.f->read_data(*p.t, (size_t) p.experts[from / p.pe] * p.pe + o, dst, m);
+                p.f->read_data(*p.t, (size_t) p.experts[from / p.pe] * p.pe + o, dst, m, true);
                 dst += m;
                 from += m;
                 n -= m;
@@ -423,11 +454,35 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     // type without a decoder ever needs it.
     scratch_bytes_ = scratch_bytes;
     const auto alloc = [&](void ** p, const size_t bytes) { *p = mem_.device(bytes); };
-    alloc(&x_, T * ne * 4);
+    alloc(&x_, T * ne * (h_.qwen4() ? h_.hc : 1) * 4);
     alloc(&cur_, T * ne * 4);
     alloc(&resid_, T * ne * 4);
     alloc(&blk_, T * ne * 4);
     alloc(&h16_, T * ne * 2);
+    if (h_.qwen4()) {
+        // Hyper-connections (#573): the grouped norm's f16 input, the up
+        // projection's gate, the low-rank pair's input and the scatter weights.
+        alloc(&xn_, T * h_.hc * ne * 4);
+        alloc(&hcg_, T * h_.hc * ne * 4);
+        alloc(&hclo_, T * h_.hc_low_rank * 4);
+        alloc(&hcinj_, T * h_.hc * 4);
+        alloc(&mixed_, T * ne * 4);
+        alloc(&hcx16_, T * h_.hc * ne * 2);
+        // the per-layer embedding's temporaries (the conv padding fits the batch)
+        alloc(&ple_norm_, T * h_.hc * ne * 4);
+        ple_hist_ = (h_.ple_conv_kernel - 1) * h_.ple_ngram;
+        ple_pad_rows_ = ple_hist_ + T;
+        alloc(&ple_pad_, ple_pad_rows_ * h_.hc * ne * 4);
+        alloc(&ple_state_, ple_hist_ * h_.hc * ne * 4);
+        if (hipMemset(ple_state_, 0, (size_t) ple_hist_ * h_.hc * ne * 4) != hipSuccess) {
+            throw std::runtime_error("cannot zero the per-layer embedding state");
+        }
+        ple_cap_rows_ = T * h_.ple_n_heads;
+        ple_rows_.assign((size_t) ple_cap_rows_, 0);
+        ple_host_ = mem_.host((size_t) std::max<int64_t>(ple_cap_rows_, 1) * (size_t) ple_row_bytes_,
+                              "cannot allocate the PLE gather buffer");
+        ple_allocated_ = true;
+    }
     alloc(&fused_, T * fused * 4);
     alloc(&z_, T * ssm_v * 4);
     alloc(&q_, T * attn_q * 4);
@@ -478,6 +533,30 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     head16_bytes_ = (size_t) std::min<int64_t>(h_.n_vocab, 32768) * ne * 2;
     const int64_t kvcap = kv_capacity > 0 ? kv_capacity : T;
     max_seq_ = kvcap;
+    if (h_.qwen4()) {
+        // QSA (#573): one pooled key per block of every full-attention layer,
+        // the incomplete block's raw keys, and this call's queries, scores and
+        // selection masks. The pooled keys are the cache; the rest is scratch.
+        qsa_enabled_ = true;
+        qsa_blocks_ = (max_seq_ + 3) / 4 + 1;
+        qsa_stride_ = (qsa_blocks_ + 63) / 64;
+        qsa_slot_.assign((size_t) h_.n_layer, -1);
+        for (int64_t il = 0; il < h_.n_layer; ++il) {
+            if (h_.compress_ratio.size() > (size_t) il && h_.compress_ratio[(size_t) il] > 0 &&
+                layers_[(size_t) il].index_q.t != nullptr) {
+                qsa_slot_[(size_t) il] = qsa_layers_++;
+                if (qsa_kpool_ == 0) qsa_kpool_ = h_.compress_ratio[(size_t) il];
+            }
+        }
+        alloc(&qsa_pool_, (size_t) qsa_layers_ * qsa_blocks_ * 128 * 4);
+        // one raw-key history per QSA layer: the chunk's keys are written after
+        // its own history rows, which differ per layer (#573)
+        alloc(&qsa_raw_, (size_t) qsa_layers_ * (T + 3) * 128 * 4);
+        alloc(&qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
+        alloc(&qsa_scores_, (size_t) T * qsa_blocks_ * 4);
+        alloc(&qsa_mask_, (size_t) T * qsa_stride_ * 8);
+        alloc(&qsa_bak_, (size_t) qsa_layers_ * (3 + kQsaSpecRows) * 128 * 4);
+    }
     int64_t n_kv = 0;
     for (int64_t il = 0; il < h_.n_layer; ++il) {
         kv_index_.push_back(layers_[(size_t) il].recurrent ? -1 : n_kv++);
@@ -639,11 +718,34 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&mtp_ks_, (size_t) mtp_cap_ * h_.n_head_kv * nblk * 2);
         alloc(&mtp_vq_, (size_t) mtp_cap_ * attn_kv / 2);
         alloc(&mtp_vs_, (size_t) mtp_cap_ * h_.n_head_kv * nblk * 2);
-        alloc(&mtp_hlast_, (size_t) T * ne * 4);
-        alloc(&mtp_hin_, (size_t) T * ne * 4);
-        alloc(&mtp_pending_, (size_t) ne * 4);
-        alloc(&mtp_g_, (size_t) ne * 4);
-        if (hipMemset(mtp_pending_, 0, (size_t) ne * 4) != hipSuccess) {
+        const int64_t hs = mtp_h_size();
+        alloc(&mtp_hlast_, (size_t) T * hs * 4);
+        alloc(&mtp_hin_, (size_t) T * hs * 4);
+        alloc(&mtp_pending_, (size_t) hs * 4);
+        alloc(&mtp_g_, (size_t) hs * 4);
+        if (h_.qwen4()) {
+            // hc * T rows of [e_norm; h_norm], f16
+            alloc(&mtp_cat_, (size_t) T * h_.hc * 2 * ne * 2);
+            // The MTP indexer only works while its cache maps positions to
+            // rows one to one (mtp_window_ == 0, contexts <= 2*window + sinks).
+            mtp_qsa_ = env_.mtp_qsa && mtp_window_ == 0 && mtp_L_.index_q.t != nullptr &&
+                       mtp_L_.index_k.t != nullptr && mtp_L_.index_q_norm != nullptr &&
+                       mtp_L_.index_k_norm != nullptr && h_.indexer_n_head > 0 &&
+                       h_.compress_ratio.size() > (size_t) h_.n_layer &&
+                       h_.compress_ratio[(size_t) h_.n_layer] > 1;
+            if (mtp_qsa_) {
+                const int64_t kpool = h_.compress_ratio[(size_t) h_.n_layer];
+                mtp_qsa_blocks_ = (kvcap + kpool - 1) / kpool + 1;
+                mtp_qsa_stride_ = (mtp_qsa_blocks_ + 63) / 64;
+                alloc(&mtp_qsa_pool_, (size_t) mtp_qsa_blocks_ * 128 * 4);
+                alloc(&mtp_qsa_raw_, (size_t) (T + 3) * 128 * 4);
+                alloc(&mtp_qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
+                alloc(&mtp_qsa_scores_, (size_t) T * mtp_qsa_blocks_ * 4);
+                alloc(&mtp_qsa_mask_, (size_t) T * mtp_qsa_stride_ * 8);
+                alloc(&mtp_qsa_bak_, (size_t) (3 + kQsaSpecRows) * 128 * 4);
+            }
+        }
+        if (hipMemset(mtp_pending_, 0, (size_t) hs * 4) != hipSuccess) {
             throw std::runtime_error("cannot clear the MTP h");
         }
     }
@@ -1006,6 +1108,11 @@ Runner::HostStage * Runner::host_stage(const int64_t il) {
 }
 
 bool Runner::reset_sequence() {
+    if (h_.qwen4()) {
+        ple_reset();
+        qsa_reset();
+        mtp_qsa_reset();
+    }
     if (dfl_tags_ != nullptr && hipMemsetAsync(dfl_tags_, 0xFF, (size_t) dfl_swa_ * 4, nullptr) != hipSuccess) {
         return fail("reset: drafter ring failed");
     }
@@ -1026,7 +1133,7 @@ bool Runner::reset_sequence() {
     }
     conv_flip_.assign((size_t) h_.n_layer, 0);
     if (mtp_pending_ != nullptr &&
-        hipMemsetAsync(mtp_pending_, 0, (size_t) h_.n_embd * 4, nullptr) != hipSuccess) {
+        hipMemsetAsync(mtp_pending_, 0, (size_t) mtp_h_size() * 4, nullptr) != hipSuccess) {
         return fail("reset: cannot clear the MTP h");
     }
     last_toks_.clear();
@@ -1049,7 +1156,17 @@ size_t Runner::checkpoint_bytes() const {
                                                      [](int64_t k) { return k >= 0; });
         bytes += 2 * (size_t) n_kv * kv_ring_ * h_.n_head_kv * h_.head_dim * 2;
     }
-    if (mtp_pending_ != nullptr) bytes += (size_t) h_.n_embd * 4;
+    if (mtp_pending_ != nullptr) bytes += (size_t) mtp_h_size() * 4;
+    if (qsa_enabled_) {
+        // the incomplete block's raw keys, per indexer layer (#573), and the
+        // sequence positions they belong to
+        bytes += (size_t) qsa_layers_ * 3 * 128 * 4 + 2 * sizeof(int64_t);
+    }
+    if (ple_allocated_) {
+        // the per-layer embedding's conv history and its n-gram predecessors
+        bytes += (size_t) ple_hist_ * h_.hc * h_.n_embd * 4;
+        bytes += (size_t) (h_.ple_ngram - 1) * sizeof(int32_t) + sizeof(int64_t);
+    }
     return bytes;
 }
 
@@ -1088,7 +1205,55 @@ bool Runner::checkpoint_copy(void * host, const bool save) {
         ok = copy(kv_k16_, ring) && copy(kv_v16_, ring);
     }
     if (ok && mtp_pending_ != nullptr) {
-        ok = copy(mtp_pending_, (size_t) h_.n_embd * 4);
+        ok = copy(mtp_pending_, (size_t) mtp_h_size() * 4);
+    }
+    if (ok && qsa_enabled_) {
+        // each indexer layer's incomplete block (three rows; hist says how many
+        // are live), then the positions, once for all layers
+        for (int64_t il = 0; il < h_.n_layer && ok; ++il) {
+            if (qsa_slot_.size() <= (size_t) il || qsa_slot_[(size_t) il] < 0) {
+                continue;
+            }
+            auto * raw = static_cast<uint8_t *>(qsa_raw_) +
+                         qsa_slot_[(size_t) il] * (max_tokens_ + 3) * 128 * 4;
+            ok = copy(raw, (size_t) 3 * 128 * 4);
+        }
+        if (ok) {
+            if (save) {
+                std::memcpy(at, &qsa_raw_pos0_, sizeof(int64_t));
+                std::memcpy(at + sizeof(int64_t), &qsa_hist_, sizeof(int64_t));
+            } else {
+                std::memcpy(&qsa_raw_pos0_, at, sizeof(int64_t));
+                std::memcpy(&qsa_hist_, at + sizeof(int64_t), sizeof(int64_t));
+                qsa_fwd_pos0_ = qsa_raw_pos0_;
+                qsa_fwd_hist_ = qsa_hist_;
+                qsa_cur_ = nullptr;
+                qsa_cur_stride_ = 0;
+                qsa_bak_valid_ = false;
+            }
+            at += 2 * sizeof(int64_t);
+        }
+    }
+    if (ok && ple_allocated_) {
+        ok = copy(ple_state_, (size_t) ple_hist_ * h_.hc * h_.n_embd * 4);
+        const int64_t nprev = h_.ple_ngram - 1;
+        std::vector<int32_t> prev((size_t) nprev, 0);
+        if (ok && save) {
+            for (int64_t i = 0; i < nprev && i < (int64_t) ple_prev_.size(); ++i) {
+                prev[(size_t) i] = ple_prev_[(size_t) i];
+            }
+            std::memcpy(at, prev.data(), (size_t) nprev * sizeof(int32_t));
+            at += (size_t) nprev * sizeof(int32_t);
+            std::memcpy(at, &ple_prev_pos_, sizeof(int64_t));
+            at += sizeof(int64_t);
+        } else if (ok) {
+            std::memcpy(prev.data(), at, (size_t) nprev * sizeof(int32_t));
+            at += (size_t) nprev * sizeof(int32_t);
+            std::memcpy(&ple_prev_pos_, at, sizeof(int64_t));
+            at += sizeof(int64_t);
+            ple_prev_.assign(prev.begin(), prev.end());
+            ple_pending_ = false;
+        }
     }
     if (!ok || hipDeviceSynchronize() != hipSuccess) {
         return fail("checkpoint: copy failed");
@@ -1120,6 +1285,12 @@ size_t Runner::kv_prefix_bytes(const int64_t n) const {
     }
     if (mtp_kq_ != nullptr) bytes += kMtpHeader + (size_t) mtp_saved_rows(n) * (attn_kv + scales + attn_kv / 2 + scales);
     if (dfl_tags_ != nullptr) bytes += 2 * dfl_ring_bytes_ + (size_t) dfl_swa_ * 4;
+    if (qsa_enabled_) {
+        // the pooled key of every complete block of the prefix (#573); the
+        // incomplete block's raw keys live in the checkpoint at the point
+        const int64_t kpool = qsa_kpool_ > 0 ? qsa_kpool_ : 1;
+        bytes += (size_t) qsa_layers_ * (n / kpool) * 128 * 4;
+    }
     return bytes;
 }
 
@@ -1221,6 +1392,36 @@ bool Runner::kv_prefix_copy(void * host, const int64_t n, const int64_t m, const
         };
         ok = whole(dfl_ring_k_, dfl_ring_bytes_) && whole(dfl_ring_v_, dfl_ring_bytes_) &&
              whole(dfl_tags_, (size_t) dfl_swa_ * 4);
+    }
+    if (ok && qsa_enabled_) {
+        // the pooled blocks of the prefix, per indexer layer; a restore to m
+        // copies the first m/kpool blocks and leaves the rest stale (the
+        // checkpoint at m brings the incomplete block's raw keys)
+        const int64_t kpool = qsa_kpool_ > 0 ? qsa_kpool_ : 1;
+        const int64_t nblocks = n / kpool;
+        const int64_t mblocks = save ? nblocks : std::min(m / kpool, nblocks);
+        const size_t row = 128 * 4;
+        for (int64_t il = 0; il < h_.n_layer && ok; ++il) {
+            if (qsa_slot_.size() <= (size_t) il || qsa_slot_[(size_t) il] < 0) {
+                continue;
+            }
+            void * pool = static_cast<uint8_t *>(qsa_pool_) +
+                          qsa_slot_[(size_t) il] * qsa_blocks_ * 128 * 4;
+            const hipError_t e =
+                save ? hipMemcpyAsync(at, pool, (size_t) mblocks * row, hipMemcpyDeviceToHost, nullptr)
+                     : hipMemcpyAsync(pool, at, (size_t) mblocks * row, hipMemcpyHostToDevice, nullptr);
+            ok = e == hipSuccess;
+            at += (size_t) nblocks * row;
+        }
+        if (ok && !save) {
+            qsa_raw_pos0_ = (m / kpool) * kpool;
+            qsa_hist_ = m - qsa_raw_pos0_;
+            qsa_fwd_pos0_ = qsa_raw_pos0_;
+            qsa_fwd_hist_ = qsa_hist_;
+            qsa_cur_ = nullptr;
+            qsa_cur_stride_ = 0;
+            qsa_bak_valid_ = false;
+        }
     }
     if (!ok || hipDeviceSynchronize() != hipSuccess) {
         return fail("saved conversation: copy failed");
@@ -1462,10 +1663,78 @@ void Runner::resolve_layers() {
         const std::string p = "blk." + std::to_string(il) + ".";
         LayerWeights & L = layers_[(size_t) il];
         L.recurrent = file_.tensor(p + "ssm_a") != nullptr;
-        L.attn_norm = resolve_f32(p + "attn_norm.weight");
-        L.post_norm = resolve_f32(p + "post_attention_norm.weight");
-        if (L.attn_norm == nullptr || L.post_norm == nullptr) {
-            throw std::runtime_error("missing layer norms in " + p);
+        if (h_.qwen4()) {
+            // qwen4exp has no layer norms: hyper-connections wrap every
+            // sub-layer and the final head (#573).
+            L.hc_attn_norm = resolve_f32(p + "hc_attn_norm.weight");
+            L.hc_ffn_norm = resolve_f32(p + "hc_ffn_norm.weight");
+            L.hc_attn_down = resolve(p + "hc_attn_down.weight");
+            L.hc_attn_up = resolve(p + "hc_attn_up.weight");
+            L.hc_ffn_down = resolve(p + "hc_ffn_down.weight");
+            L.hc_ffn_up = resolve(p + "hc_ffn_up.weight");
+            const Mat ai = resolve(p + "hc_attn_inject.weight");
+            const Mat fi = resolve(p + "hc_ffn_inject.weight");
+            // The inject rows are dequantized to f32 once: 4 rows is below the
+            // tile GEMM's minimum (#573).
+            const auto inject_f32 = [&](const Mat & m) -> const float * {
+                if (m.t->type == 0) {
+                    return static_cast<const float *>(m.dev);
+                }
+                float * w = static_cast<float *>(mem_.device((size_t) numel(*m.t) * 4));
+                if (!omph::kernels::dequantize(m.t->type, m.dev, w, numel(*m.t), false, nullptr)) {
+                    throw std::runtime_error("cannot dequantize the inject rows in " + p);
+                }
+                return w;
+            };
+            if (L.hc_attn_norm == nullptr || L.hc_ffn_norm == nullptr ||
+                L.hc_attn_down.t == nullptr || L.hc_attn_up.t == nullptr ||
+                L.hc_ffn_down.t == nullptr || L.hc_ffn_up.t == nullptr ||
+                ai.t == nullptr || fi.t == nullptr) {
+                throw std::runtime_error("hyper-connection tensors missing in " + p);
+            }
+            L.hc_attn_inject = inject_f32(ai);
+            L.hc_ffn_inject = inject_f32(fi);
+            if (h_.is_ple(il)) {
+                L.ple_key = resolve(p + "ple_key.weight");
+                L.ple_value = resolve(p + "ple_value.weight");
+                L.ple_norm_key = resolve_f32(p + "ple_norm_key.weight");
+                L.ple_norm_query = resolve_f32(p + "ple_norm_query.weight");
+                L.ple_norm_conv = resolve_f32(p + "ple_norm_conv.weight");
+                const Mat conv = resolve(p + "ple_conv1d.weight");
+                if (L.ple_key.t == nullptr || L.ple_value.t == nullptr ||
+                    L.ple_norm_key == nullptr || L.ple_norm_query == nullptr ||
+                    L.ple_norm_conv == nullptr || conv.t == nullptr || ple_tb_ == nullptr) {
+                    throw std::runtime_error("per-layer embedding tensors missing in " + p);
+                }
+                if (conv.t->type == 0) {
+                    L.ple_conv_w = static_cast<const float *>(conv.dev);
+                } else {
+                    // the GGUF keeps the conv kernel as F16; the kernel reads f32,
+                    // and f16 -> f32 is exact (#573)
+                    float * wf = static_cast<float *>(mem_.device((size_t) numel(*conv.t) * 4));
+                    if (!omph::kernels::dequantize(conv.t->type, conv.dev, wf, numel(*conv.t), false,
+                                                   nullptr)) {
+                        throw std::runtime_error("cannot dequantize " + p + "ple_conv1d.weight");
+                    }
+                    L.ple_conv_w = wf;
+                }
+            }
+            if (!L.recurrent && il < (int64_t) h_.compress_ratio.size() && h_.compress_ratio[(size_t) il] > 0) {
+                L.index_q = resolve(p + "indexer.q_proj.weight");
+                L.index_k = resolve(p + "indexer.k_proj.weight");
+                L.index_q_norm = resolve_f32(p + "indexer.q_norm.weight");
+                L.index_k_norm = resolve_f32(p + "indexer.k_norm.weight");
+                if (L.index_q.t == nullptr || L.index_k.t == nullptr ||
+                    L.index_q_norm == nullptr || L.index_k_norm == nullptr) {
+                    throw std::runtime_error("QSA indexer tensors missing in " + p);
+                }
+            }
+        } else {
+            L.attn_norm = resolve_f32(p + "attn_norm.weight");
+            L.post_norm = resolve_f32(p + "post_attention_norm.weight");
+            if (L.attn_norm == nullptr || L.post_norm == nullptr) {
+                throw std::runtime_error("missing layer norms in " + p);
+            }
         }
         if (h_.moe()) {
             // The routed experts' weights are a flat block array per tensor
@@ -1497,17 +1766,32 @@ void Runner::resolve_layers() {
             L.conv_w = resolve_f32(p + "ssm_conv1d.weight");
             const Mat wb = resolve(p + "ssm_beta.weight");
             const Mat wa = resolve(p + "ssm_alpha.weight");
-            const bool ab_f32 = wb.t->type == 0 && wa.t->type == 0;
             if (L.dt_bias == nullptr || L.ssm_a == nullptr || L.ssm_norm == nullptr ||
                 L.conv_w == nullptr || wb.t == nullptr || wa.t == nullptr ||
-                wb.t->type != wa.t->type || (wb.t->type != 30 && !ab_f32)) {
+                wb.t->type != wa.t->type) {
                 throw std::runtime_error("delta-net tensors missing in " + p +
-                                         " (ssm_beta / ssm_alpha must be BF16, or both F32: "
-                                         "the F32 dot lands in #493)");
+                                         " (ssm_beta / ssm_alpha)");
             }
-            L.w_beta = static_cast<const uint16_t *>(wb.dev);
-            L.w_alpha = static_cast<const uint16_t *>(wa.dev);
-            L.ssm_ab_f32 = ab_f32;
+            if (wb.t->type == 0 || wb.t->type == 30) {
+                L.w_beta = static_cast<const uint16_t *>(wb.dev);
+                L.w_alpha = static_cast<const uint16_t *>(wa.dev);
+                L.ssm_ab_f32 = wb.t->type == 0;
+            } else {
+                // qwen4exp's pair is Q8_0 (#573): the delta rule reads f32, so
+                // dequantize both once at load, exactly (Q8_0 -> f32 is lossless)
+                const int64_t nb = numel(*wb.t);
+                const int64_t na = numel(*wa.t);
+                float * b = static_cast<float *>(mem_.device((size_t) nb * 4));
+                float * a = static_cast<float *>(mem_.device((size_t) na * 4));
+                if (!omph::kernels::dequantize(wb.t->type, wb.dev, b, nb, false, nullptr) ||
+                    !omph::kernels::dequantize(wa.t->type, wa.dev, a, na, false, nullptr) ||
+                    hipDeviceSynchronize() != hipSuccess) {
+                    throw std::runtime_error("cannot dequantize ssm_beta / ssm_alpha in " + p);
+                }
+                L.w_beta = reinterpret_cast<const uint16_t *>(b);
+                L.w_alpha = reinterpret_cast<const uint16_t *>(a);
+                L.ssm_ab_f32 = true;
+            }
             L.attn_qkv = resolve(p + "attn_qkv.weight");
             L.attn_gate = resolve(p + "attn_gate.weight");
             L.ssm_out = resolve(p + "ssm_out.weight");
@@ -1526,8 +1810,45 @@ void Runner::resolve_layers() {
     if (mtp_) {
         const std::string p = "blk." + std::to_string(h_.n_layer) + ".";
         LayerWeights & L = mtp_L_;
-        L.attn_norm = resolve_f32(p + "attn_norm.weight");
-        L.post_norm = resolve_f32(p + "post_attention_norm.weight");
+        if (h_.qwen4()) {
+            // the MTP block is a hyper-connection block too (#573)
+            L.hc_attn_norm = resolve_f32(p + "hc_attn_norm.weight");
+            L.hc_ffn_norm = resolve_f32(p + "hc_ffn_norm.weight");
+            L.hc_attn_down = resolve(p + "hc_attn_down.weight");
+            L.hc_attn_up = resolve(p + "hc_attn_up.weight");
+            L.hc_ffn_down = resolve(p + "hc_ffn_down.weight");
+            L.hc_ffn_up = resolve(p + "hc_ffn_up.weight");
+            const Mat ai = resolve(p + "hc_attn_inject.weight");
+            const Mat fi = resolve(p + "hc_ffn_inject.weight");
+            const auto inject_f32 = [&](const Mat & m) -> const float * {
+                if (m.t->type == 0) {
+                    return static_cast<const float *>(m.dev);
+                }
+                float * w = static_cast<float *>(mem_.device((size_t) numel(*m.t) * 4));
+                if (!omph::kernels::dequantize(m.t->type, m.dev, w, numel(*m.t), false, nullptr)) {
+                    throw std::runtime_error("cannot dequantize the MTP inject rows");
+                }
+                return w;
+            };
+            if (L.hc_attn_norm == nullptr || L.hc_ffn_norm == nullptr ||
+                L.hc_attn_down.t == nullptr || L.hc_attn_up.t == nullptr ||
+                L.hc_ffn_down.t == nullptr || L.hc_ffn_up.t == nullptr ||
+                ai.t == nullptr || fi.t == nullptr) {
+                throw std::runtime_error("MTP hyper-connection tensors missing in " + p);
+            }
+            L.hc_attn_inject = inject_f32(ai);
+            L.hc_ffn_inject = inject_f32(fi);
+            mtp_head_gamma_ = resolve_f32(p + "nextn.hc_head_norm.weight");
+            mtp_head_down_ = resolve(p + "nextn.hc_head_down.weight");
+            mtp_head_up_ = resolve(p + "nextn.hc_head_up.weight");
+            L.index_q = resolve(p + "indexer.q_proj.weight");
+            L.index_k = resolve(p + "indexer.k_proj.weight");
+            L.index_q_norm = resolve_f32(p + "indexer.q_norm.weight");
+            L.index_k_norm = resolve_f32(p + "indexer.k_norm.weight");
+        } else {
+            L.attn_norm = resolve_f32(p + "attn_norm.weight");
+            L.post_norm = resolve_f32(p + "post_attention_norm.weight");
+        }
         L.q_norm = resolve_f32(p + "attn_q_norm.weight");
         L.k_norm = resolve_f32(p + "attn_k_norm.weight");
         L.attn_q = resolve(p + "attn_q.weight");
@@ -1552,18 +1873,40 @@ void Runner::resolve_layers() {
         mtp_eh_ = resolve(p + "nextn.eh_proj.weight");
         mtp_enorm_ = resolve_f32(p + "nextn.enorm.weight");
         mtp_hnorm_ = resolve_f32(p + "nextn.hnorm.weight");
-        mtp_head_norm_ = resolve_f32(p + "nextn.shared_head_norm.weight");
-        if (L.attn_norm == nullptr || L.post_norm == nullptr || L.q_norm == nullptr ||
-            L.k_norm == nullptr || mtp_eh_.t == nullptr || mtp_enorm_ == nullptr ||
-            mtp_hnorm_ == nullptr || mtp_head_norm_ == nullptr || L.attn_q.t == nullptr ||
-            (h_.moe() ? L.ffn_gate_exps.t == nullptr : L.ffn_down.t == nullptr)) {
-            throw std::runtime_error("the model has no complete MTP block (" + p + "nextn.*)");
+        if (h_.qwen4()) {
+            if (mtp_head_gamma_ == nullptr || mtp_head_down_.t == nullptr ||
+                mtp_head_up_.t == nullptr || mtp_eh_.t == nullptr || mtp_enorm_ == nullptr ||
+                mtp_hnorm_ == nullptr || L.q_norm == nullptr || L.k_norm == nullptr ||
+                L.attn_q.t == nullptr || L.ffn_gate_exps.t == nullptr) {
+                throw std::runtime_error("the model has no complete MTP block (" + p + "nextn.*)");
+            }
+        } else {
+            mtp_head_norm_ = resolve_f32(p + "nextn.shared_head_norm.weight");
+            if (L.attn_norm == nullptr || L.post_norm == nullptr || L.q_norm == nullptr ||
+                L.k_norm == nullptr || mtp_eh_.t == nullptr || mtp_enorm_ == nullptr ||
+                mtp_hnorm_ == nullptr || mtp_head_norm_ == nullptr || L.attn_q.t == nullptr ||
+                (h_.moe() ? L.ffn_gate_exps.t == nullptr : L.ffn_down.t == nullptr)) {
+                throw std::runtime_error("the model has no complete MTP block (" + p + "nextn.*)");
+            }
         }
+    }
+    if (h_.qwen4() && hipDeviceSynchronize() != hipSuccess) {
+        throw std::runtime_error("qwen4exp: the load-time dequantizations failed");
     }
     head_ = resolve("output.weight");
     out_norm_ = resolve_f32("output_norm.weight");
+    if (h_.qwen4()) {
+        hc_head_norm_ = resolve_f32("output_hc_norm.weight");
+        hc_head_down_ = resolve("output_hc_down.weight");
+        hc_head_up_ = resolve("output_hc_up.weight");
+        if (hc_head_norm_ == nullptr || hc_head_down_.t == nullptr || hc_head_up_.t == nullptr) {
+            throw std::runtime_error("the final hyper-connection head is missing "
+                                     "(output_hc_norm / output_hc_down / output_hc_up)");
+        }
+    }
     const omph::gguf::TensorInfo * te = file_.tensor("token_embd.weight");
-    if (head_.t == nullptr || out_norm_ == nullptr || te == nullptr || embd_host_ == nullptr) {
+    if (head_.t == nullptr || te == nullptr || embd_host_ == nullptr ||
+        (out_norm_ == nullptr && hc_head_norm_ == nullptr)) {
         throw std::runtime_error("output.weight / output_norm / token_embd missing");
     }
     embd_type_ = te->type;
@@ -1945,6 +2288,9 @@ bool Runner::commit(const int64_t accepted, const int64_t drafts_accepted) {
     const int64_t T = verify_tokens_;
     if (T == 0 || accepted < 1 || accepted > T) {
         return fail("commit: no verification, or accepted out of range");
+    }
+    if (h_.qwen4() && (!ple_commit(accepted) || !qsa_commit(accepted))) {
+        return false;
     }
     if ((int64_t) last_toks_.size() >= accepted) {
         observe_draft(last_toks_.data(), accepted);  // the verified tokens kept

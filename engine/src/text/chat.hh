@@ -19,11 +19,12 @@ class Tokenizer;
 // Original is Qwen3.8's template; a file whose template is the Qwen3.5 / 3.6
 // one (Ornith, #497: no reasoning effort) renders as Qwen35 -
 // resolve_chat_template picks it from the file's tokenizer.chat_template.
-enum class ChatTemplate { Original, Sharp, Qwen35 };
+enum class ChatTemplate { Original, Sharp, Qwen35, Qwen4 };
 
 // The requested template for this file (its tokenizer.chat_template): Original
 // becomes Qwen35 when the file's template has no reasoning_effort (the Qwen3.8
-// template's marker); Sharp, written for Qwen3.8's format, throws there.
+// template's marker) and Qwen4 when it accepts the `off` effort (#573); Sharp,
+// written for Qwen3.8's format, throws there.
 ChatTemplate resolve_chat_template(ChatTemplate tpl, const std::string & file_template);
 
 // A --chat-template value: "original" or "sharp" (anything else throws).
@@ -68,6 +69,9 @@ std::vector<Segment> render_chat_segments(const Json & request, ChatTemplate tpl
 
 // The Sharp renderer (#392), behind render_chat_segments.
 std::vector<Segment> render_chat_segments_sharp(const Json & request);
+
+// The Qwen4 renderer (#573), behind render_chat_segments.
+std::vector<Segment> render_chat_segments_qwen4(const Json & request);
 
 // The segments' text, joined (what render_chat returns).
 std::string join_segments(const std::vector<Segment> & segments);
