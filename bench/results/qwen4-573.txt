@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B (qwen4exp): first end-to-end numbers (#573)
 
-engine: feat/573-qwen4exp (`11b60a9` plus the `OMPH_MTP_QSA` control; QSA 85227cd + the
-per-forward state fix 11b60a9, MTP 9bcd589, page-cache fix fecfccb).
+engine: feat/573-qwen4exp (`2f65838` plus the `OMPH_MTP_QSA` control; QSA 85227cd + the
+per-forward state fix 11b60a9, MTP 9bcd589, page-cache fix fecfccb, checkpoint/saved-conversation
+state 2f65838).
 RX 9060 XT 16 GB, desktop active, ROCm 7.16 (the `LD_PRELOAD` 32-byte malloc workaround,
 the runtime's first-launch vmovdqa fault).  llama.cpp reference: `8ebee8b`.
 
@@ -74,7 +75,11 @@ minimum that fits 16 GB; 8ebee8b): **pp512 174.3 +- 84.8 t/s, tg128 30.1 +- 2.6 
 The engine's experts are pinned host memory read over PCIe, so its prefill keeps using the GPU
 (1190 t/s at 12k against 174 at 512 here); decode 18-24 ms plain, 10.8-18.6 ms MTP.
 
-## Known limitation
+## Saved conversations
 
-Saved conversations / sequence checkpoints do not carry the QSA pooled keys yet (see the issue):
-a restored qwen4 conversation would select from a stale indexer cache.
+The QSA pooled/raw state and the PLE conv history now ride in the sequence checkpoints and the
+saved-conversation blob (`2f65838`).  `tools/check_conversations.py` on UD-Q4_K_M with MTP,
+thinking off and on: turn 2 restored 4878 / 4813 prompt tokens and answered identically; a
+rewritten history keeping the system resumed 4217 tokens and answered identically to the cold
+prefill; the negative control (divergence inside the first message) restarted the caches and
+still matched.
