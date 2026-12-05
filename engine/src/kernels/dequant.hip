@@ -200,6 +200,34 @@ __global__ void dequant_q6_k_kernel(const uint8_t * __restrict__ src, T * __rest
     dst[e] = to_out<T>(d * s * (float) (q - 32));
 }
 
+// ---------------------------------------------------------------- F16 / IQ4_NL
+
+template <typename T>
+__global__ void dequant_f16_kernel(const uint8_t * __restrict__ src, T * __restrict__ dst,
+                                   const long long n) {
+    const long long e = thread_index();
+    if (e < n) {
+        dst[e] = to_out<T>(f16_at(src + 2 * e));
+    }
+}
+
+// 18-byte blocks: d (f16), 16 bytes of 4-bit codes; the low nibbles are the
+// first 16 weights, the high nibbles the next 16 (the kvalues_iq4nl codebook).
+template <typename T>
+__global__ void dequant_iq4_nl_kernel(const uint8_t * __restrict__ src, T * __restrict__ dst,
+                                      const long long n) {
+    const long long e = thread_index();
+    if (e >= n) {
+        return;
+    }
+    const uint8_t * blk = src + (e >> 5) * 18;
+    const int j = (int) (e & 31);
+    const float d = f16_at(blk);
+    const uint8_t q = blk[2 + (j & 15)];
+    const int idx = (j < 16) ? (q & 15) : (q >> 4);
+    dst[e] = to_out<T>(d * (float) kKvaluesIq4nl[idx]);
+}
+
 // ----------------------------------------------------------------- IQ4_XS
 
 template <typename T>
@@ -499,6 +527,17 @@ bool launch(const uint32_t type, const void * src, void * dst, const int64_t n,
     }
     if (type == 30) {  // BF16
         dequant_bf16_kernel<T><<<grid, kDequantBlock, 0, stream>>>(reinterpret_cast<const uint16_t *>(s), d, ll);
+        return true;
+    }
+    if (type == 1) {  // F16
+        dequant_f16_kernel<T><<<grid, kDequantBlock, 0, stream>>>(s, d, ll);
+        return true;
+    }
+    if (type == 20) {  // IQ4_NL
+        if (n % 32 != 0) {
+            return false;
+        }
+        dequant_iq4_nl_kernel<T><<<grid, kDequantBlock, 0, stream>>>(s, d, ll);
         return true;
     }
     if (type == 2 || type == 8) {  // the legacy 32-wide blocks (#492)
