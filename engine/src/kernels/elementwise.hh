@@ -53,4 +53,37 @@ bool swiglu_f16(const float * x, const float * y, void * out_f16, int64_t n, hip
 // q8_1), and back to f16: the activations an int8 GEMM would see (#213).
 bool q8_roundtrip_f16(const void * x, void * out, int64_t rows, int64_t k, int block, hipStream_t stream);
 
+// --- qwen4exp (#573) ---
+
+// Hyper-connections keep `hc` residual streams of `ne` values per token.
+// The mix's normalized input: out[t, s*ne + d] = x[t, s*ne + d] * rsqrt(mean
+// over d of x^2 + eps) * w[s*ne + d] (w is the [ne, hc] gamma the converter
+// wrote as one vector, stream-major per token like x).
+bool hc_norm(const float * x, const float * w, float * out, int64_t tokens, int64_t ne,
+             int64_t hc, float eps, hipStream_t stream);
+
+// The mixed stream: out[t*ne + d] = (1/hc) * sum over s of
+// x[t, s*ne + d] * sigmoid(gate[t, s*ne + d]).
+bool hc_gated_mean(const float * x, const float * gate, float * out, int64_t tokens, int64_t ne,
+                   int64_t hc, hipStream_t stream);
+
+// The block output back into every stream: res[t, s*ne + d] +=
+// blk[t*ne + d] * 2 * sigmoid(inject[t*hc + s]) (2*sigmoid centres the weights
+// on 1, so a zero injection is a plain residual add).
+bool hc_combine(float * res, const float * blk, const float * inject, int64_t tokens, int64_t ne,
+                int64_t hc, hipStream_t stream);
+
+// The per-layer embedding's gate: gate[i] = sigmoid(sign(s[i]) *
+// sqrt(clamp(|s[i]|, 1e-6, inf))) - the reference's signed square root.
+bool ple_gate(const float * s, float * gate, int64_t n, hipStream_t stream);
+
+// The per-layer embedding's dilated depthwise causal conv, its silu, and the
+// three-way add: out[t, c] = hidden[t, c] + gated[t, c] + silu(sum over k of
+// w[k, c] * padded[t + hist - (kern-1-k)*dil, c]). `padded` holds the conv
+// history's `hist` rows followed by this forward's `tokens` rows, each
+// `channels` f32; `w` is the [kern, channels] kernel.
+bool ple_conv_add(const float * padded, const float * w, const float * hidden,
+                  const float * gated, float * out, int64_t tokens, int64_t hist,
+                  int64_t channels, int64_t kern, int64_t dil, hipStream_t stream);
+
 } // namespace omph::kernels

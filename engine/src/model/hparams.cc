@@ -49,13 +49,14 @@ HParams read_hparams(const omph::gguf::File & f) {
         if (a->as_str(s)) h.arch = std::string(s);
     }
     // The prefix of every hyperparameter key is the architecture name. This
-    // engine runs the qwen35 family; anything else is refused here, before a
-    // single tensor is read, rather than by a kernel that cannot say why.
-    if (h.arch != "qwen35" && h.arch != "qwen35moe") {
+    // engine runs the qwen35 family and qwen4exp (#573); anything else is
+    // refused here, before a single tensor is read, rather than by a kernel
+    // that cannot say why.
+    if (h.arch != "qwen35" && h.arch != "qwen35moe" && h.arch != "qwen4exp") {
         throw std::runtime_error("unsupported architecture '" + h.arch +
-                                 "' (this engine runs qwen35 and qwen35moe, #490)");
+                                 "' (this engine runs qwen35, qwen35moe and qwen4exp)");
     }
-    const bool moe = h.arch == "qwen35moe";
+    const bool moe = h.arch == "qwen35moe" || h.arch == "qwen4exp";
     const std::string p = h.arch + ".";
     meta_int(f, (p + "embedding_length").c_str(), h.n_embd);
     meta_int(f, (p + "block_count").c_str(), h.n_layer);
@@ -77,6 +78,47 @@ HParams read_hparams(const omph::gguf::File & f) {
     }
     h.eps = meta_float(f, (p + "attention.layer_norm_rms_epsilon").c_str(), 1e-6);
     h.freq_base = meta_float(f, (p + "rope.freq_base").c_str(), 10000.0);
+    if (h.qwen4()) {
+        // Hyper-connections, the QSA indexer and the per-layer embeddings: all
+        // three are required by this engine (a qwen4exp without them is a
+        // different model), so a missing key is refused, not defaulted.
+        meta_int(f, (p + "hyper_connection.count").c_str(), h.hc);
+        meta_int(f, (p + "hyper_connection.low_rank").c_str(), h.hc_low_rank);
+        meta_int(f, (p + "attention.indexer.head_count").c_str(), h.indexer_n_head);
+        meta_int(f, (p + "attention.indexer.key_length").c_str(), h.indexer_head_dim);
+        meta_int(f, (p + "attention.indexer.top_k").c_str(), h.indexer_top_k);
+        meta_int(f, (p + "ple.ngram_size").c_str(), h.ple_ngram);
+        meta_int(f, (p + "ple.heads_per_ngram").c_str(), h.ple_heads_per_ngram);
+        meta_int(f, (p + "ple.conv_kernel").c_str(), h.ple_conv_kernel);
+        meta_int(f, (p + "ple.eos_token_id").c_str(), h.ple_eos);
+        meta_int(f, (p + "ple.image_token_id").c_str(), h.ple_image);
+        meta_int(f, (p + "embedding_length_per_layer_input").c_str(), h.ple_head_dim);
+        if (f.find(p + "attention.compress_ratios") != nullptr) {
+            const std::vector<int64_t> r = f.int_array(p + "attention.compress_ratios");
+            for (const int64_t v : r) h.compress_ratio.push_back((int) v);
+        }
+        if (f.find(p + "ple.layers") != nullptr) {
+            for (const int64_t v : f.int_array(p + "ple.layers")) h.ple_layers.push_back((int) v);
+        }
+        if (f.find(p + "ple.layer_multipliers") != nullptr) {
+            h.ple_layer_multipliers = f.int_array(p + "ple.layer_multipliers");
+        }
+        if (f.find(p + "ple.head_offsets") != nullptr) {
+            h.ple_head_offsets = f.int_array(p + "ple.head_offsets");
+        }
+        if (f.find(p + "ple.head_vocab_sizes") != nullptr) {
+            h.ple_head_vocab_sizes = f.int_array(p + "ple.head_vocab_sizes");
+        }
+        h.ple_n_heads = (h.ple_ngram - 1) * h.ple_heads_per_ngram;
+        if (h.hc < 2 || h.hc_low_rank <= 0 || h.indexer_n_head <= 0 || h.indexer_head_dim <= 0 ||
+            h.indexer_top_k <= 0 || h.ple_n_heads <= 0 || h.ple_head_dim <= 0 ||
+            h.ple_conv_kernel <= 1 || (int64_t) h.ple_layer_multipliers.size() < h.ple_ngram ||
+            (int64_t) h.ple_head_offsets.size() < h.ple_n_heads ||
+            (int64_t) h.ple_head_vocab_sizes.size() < h.ple_n_heads ||
+            h.compress_ratio.size() < (size_t) h.n_layer) {
+            throw std::runtime_error("incomplete qwen4exp hyperparameters");
+        }
+    }
     if (f.find(p + "rope.dimension_sections") != nullptr) {
         const std::vector<int64_t> sec = f.int_array(p + "rope.dimension_sections");
         for (size_t i = 0; i < 3 && i < sec.size(); ++i) h.rope_sections[i] = (int) sec[i];
@@ -119,7 +161,7 @@ HParams read_hparams(const omph::gguf::File & f) {
     const omph::gguf::TensorInfo * out = f.tensor("output.weight");
     const auto refuse = [&h](const std::string & what) {
         throw std::runtime_error("unsupported model: " + what +
-                                 " (this engine runs qwen35 and qwen35moe, #490)");
+                                 " (this engine runs qwen35, qwen35moe and qwen4exp)");
     };
     if (h.head_dim != omph::kernels::kHeadDim || h.n_rot > h.head_dim || h.n_rot % 2 != 0) {
         refuse("attention head_dim " + std::to_string(h.head_dim) + " with rope " +

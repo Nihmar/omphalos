@@ -11,7 +11,7 @@
 namespace omph::model {
 
 struct HParams {
-    std::string arch;  // general.architecture (qwen35, qwen35moe)
+    std::string arch;  // general.architecture (qwen35, qwen35moe, qwen4exp)
     int64_t n_embd = 0;
     int64_t n_layer = 0;
     int64_t n_vocab = 0;
@@ -35,7 +35,39 @@ struct HParams {
     double freq_base = 10000.0;
     int rope_sections[3] = {0, 0, 0};  // M-RoPE t / h / w frequency pairs (#160)
 
+    // --- qwen4exp (#573) ---
+    // Hyper-connections: `hc` residual streams of n_embd, mixed through a
+    // low-rank (hc_low_rank) down/up pair instead of a layer norm.
+    int64_t hc = 0;
+    int64_t hc_low_rank = 0;
+    // QSA indexer: `indexer_n_head` heads of `indexer_head_dim` score the keys
+    // of every `compress_ratio` positions; the top `indexer_top_k` blocks plus
+    // the incomplete tail are attended.
+    int64_t indexer_n_head = 0;
+    int64_t indexer_head_dim = 0;
+    int64_t indexer_top_k = 0;
+    std::vector<int> compress_ratio;         // per layer (0: no indexer)
+    // Per-layer embeddings: the 1-gram-less n-gram hash table at `ple_layers`.
+    int64_t ple_ngram = 0;
+    int64_t ple_heads_per_ngram = 0;
+    int64_t ple_n_heads = 0;  // (ple_ngram - 1) * ple_heads_per_ngram
+    int64_t ple_head_dim = 0;
+    int64_t ple_conv_kernel = 0;
+    int64_t ple_eos = 0;
+    int64_t ple_image = 0;
+    std::vector<int> ple_layers;
+    std::vector<int64_t> ple_layer_multipliers;
+    std::vector<int64_t> ple_head_offsets;
+    std::vector<int64_t> ple_head_vocab_sizes;
+
     bool moe() const { return n_expert > 0; }
+    bool qwen4() const { return arch == "qwen4exp"; }
+    bool is_ple(const int64_t il) const {
+        for (const int l : ple_layers) {
+            if (l == il) return true;
+        }
+        return false;
+    }
 };
 
 // Throws when a hyperparameter is missing or outside what the kernels support.
