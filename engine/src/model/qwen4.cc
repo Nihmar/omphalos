@@ -250,6 +250,77 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
     return true;
 }
 
+void Runner::mtp_qsa_reset() {
+    mtp_qsa_raw_pos0_ = 0;
+    mtp_qsa_hist_ = 0;
+    mtp_qsa_cur_ = nullptr;
+    mtp_qsa_cur_stride_ = 0;
+    mtp_qsa_bak_valid_ = false;
+}
+
+// The MTP block's indexer (#573): the same pooling/selection as the trunk, one
+// layer, over the MTP cache's rows, which are positions while its cache is not
+// windowed (mtp_window_ == 0, checked at load).  `select` false is the fill
+// (K/V only): the state advances and no mask is built.
+bool Runner::mtp_qsa_forward(const LayerWeights & L, const int64_t T, const int64_t pos0,
+                             const bool select) {
+    const int64_t dim = omph::kernels::kQsaDim;
+    const int64_t heads = h_.indexer_n_head;
+    if (!mtp_qsa_ || L.index_k.t == nullptr || L.index_q.t == nullptr ||
+        L.index_k_norm == nullptr || L.index_q_norm == nullptr || T <= 0 ||
+        h_.compress_ratio.size() <= (size_t) h_.n_layer) {
+        return fail("MTP QSA: the indexer is not available");
+    }
+    const int64_t kpool = h_.compress_ratio[(size_t) h_.n_layer];
+    if (kpool <= 1 || h_.indexer_top_k % kpool != 0) {
+        return fail("MTP QSA: the compress ratio does not divide the top-k budget");
+    }
+    auto * raw = static_cast<float *>(mtp_qsa_raw_);
+    if (!matmul(L.index_k, h16_, raw + mtp_qsa_hist_ * dim, dim, h_.n_embd, T)) {
+        return fail("MTP QSA: indexer key projection failed");
+    }
+    const int64_t end = pos0 + T;
+    const int64_t b0 = mtp_qsa_raw_pos0_ / kpool;
+    const int64_t b1 = end / kpool;
+    if (!omph::kernels::qsa_pool(raw, L.index_k_norm, static_cast<float *>(mtp_qsa_pool_), b0, b1,
+                                 mtp_qsa_raw_pos0_, kpool, (float) h_.eps, h_.n_rot,
+                                 (float) h_.freq_base, nullptr)) {
+        return fail("MTP QSA: pooling failed");
+    }
+    const int64_t tail_start = (end / kpool) * kpool;
+    const int64_t tail = end - tail_start;
+    if (tail > 0 &&
+        hipMemcpyAsync(raw, raw + (tail_start - mtp_qsa_raw_pos0_) * dim, (size_t) tail * dim * 4,
+                       hipMemcpyDeviceToDevice, nullptr) != hipSuccess) {
+        return fail("MTP QSA: history copy failed");
+    }
+    mtp_qsa_raw_pos0_ = tail_start;
+    mtp_qsa_hist_ = tail;
+    mtp_qsa_cur_ = nullptr;
+    if (!select) {
+        return true;
+    }
+    if (!matmul(L.index_q, h16_, static_cast<float *>(mtp_qsa_q_), heads * dim, h_.n_embd, T)) {
+        return fail("MTP QSA: indexer query projection failed");
+    }
+    if (!omph::kernels::qsa_norm_rope(static_cast<float *>(mtp_qsa_q_), L.index_q_norm, T * heads,
+                                      heads, (float) h_.eps, h_.n_rot, (float) h_.freq_base,
+                                      pos0, nullptr) ||
+        !omph::kernels::qsa_scores(static_cast<const float *>(mtp_qsa_q_),
+                                   static_cast<const float *>(mtp_qsa_pool_),
+                                   static_cast<float *>(mtp_qsa_scores_), T, mtp_qsa_blocks_, pos0,
+                                   kpool, heads, 1.0f / std::sqrt((float) dim), nullptr) ||
+        !omph::kernels::qsa_topk_mask(static_cast<const float *>(mtp_qsa_scores_),
+                                      static_cast<uint64_t *>(mtp_qsa_mask_), T, mtp_qsa_blocks_,
+                                      mtp_qsa_stride_, h_.indexer_top_k / kpool, pos0, kpool,
+                                      nullptr)) {
+        return fail("MTP QSA: selection failed");
+    }
+    mtp_qsa_cur_ = static_cast<const uint64_t *>(mtp_qsa_mask_);
+    mtp_qsa_cur_stride_ = mtp_qsa_stride_;
+    return true;
+}
+
 void Runner::qsa_reset() {
     qsa_raw_pos0_ = 0;
     qsa_hist_ = 0;

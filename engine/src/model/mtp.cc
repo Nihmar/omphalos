@@ -94,15 +94,24 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
             !mtp_rows(pos0, T, kv_only)) {
             return fail("mtp: input failed");
         }
-        // the block's attention is one of the model's hyper-connection layers;
-        // its windowed cache is read densely (the indexer is not run here: the
-        // drafts are verified by the trunk, so a weaker drafter only costs speed)
+        // the block's attention is one of the model's hyper-connection layers
         qsa_cur_ = nullptr;
         if (!hc_mix(L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inject, T,
                     static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
             !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
                                             nullptr)) {
             return fail("mtp: attention mix failed");
+        }
+        // the drafter's indexer (#573): the fill advances its pooled keys, a
+        // draft selects the top blocks + tail for its one query
+        if (mtp_qsa_) {
+            if (!mtp_qsa_forward(L0, T, pos0, !kv_only)) {
+                return false;
+            }
+            if (!kv_only) {
+                qsa_cur_ = mtp_qsa_cur_;
+                qsa_cur_stride_ = mtp_qsa_cur_stride_;
+            }
         }
     } else {
         // [enorm(e); hnorm(h)] per token into ffn16_ (f16)
@@ -131,6 +140,7 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
     rope_delta_ += pos0 - row;
     const bool att = attn_layer(h_.n_layer, mtp_L_, T, row, kv_only);
     rope_delta_ = delta;
+    qsa_cur_ = nullptr;
     if (!att) {
         return fail("mtp: attention failed");
     }
@@ -253,6 +263,17 @@ bool Runner::mtp_fill(const int64_t keep) {
     if (keep < 1 || keep > (int64_t) last_toks_.size()) {
         return fail("mtp fill: nothing to keep");
     }
+    // a draft chain advanced the MTP indexer with speculative tokens: back to
+    // the chain's start, then the fill advances it over the kept tokens
+    if (mtp_qsa_bak_valid_) {
+        mtp_qsa_raw_pos0_ = mtp_qsa_bak_pos0_;
+        mtp_qsa_hist_ = mtp_qsa_bak_hist_;
+        if (hipMemcpy(mtp_qsa_raw_, mtp_qsa_bak_, (size_t) mtp_qsa_hist_ * 128 * 4,
+                      hipMemcpyDeviceToDevice) != hipSuccess) {
+            return fail("mtp fill: qsa history restore failed");
+        }
+        mtp_qsa_bak_valid_ = false;
+    }
     // h rows of the pairs: [h_{pos0-1}; h_{pos0} .. h_{pos0+keep-2}]
     const size_t row = (size_t) mtp_h_size() * 4;
     auto * hin = static_cast<uint8_t *>(mtp_hin_);
@@ -281,6 +302,15 @@ bool Runner::mtp_draft(const int32_t token, const int64_t pos, const int64_t k,
                        std::vector<int32_t> & drafts, std::vector<float> * logits,
                        const std::function<int32_t(float *, int64_t)> * pick, const bool prefix_logits) {
     drafts.clear();
+    if (mtp_qsa_ && !mtp_qsa_bak_valid_) {
+        mtp_qsa_bak_valid_ = true;
+        mtp_qsa_bak_pos0_ = mtp_qsa_raw_pos0_;
+        mtp_qsa_bak_hist_ = mtp_qsa_hist_;
+        if (hipMemcpy(mtp_qsa_bak_, mtp_qsa_raw_, (size_t) mtp_qsa_hist_ * 128 * 4,
+                      hipMemcpyDeviceToDevice) != hipSuccess) {
+            return fail("mtp draft: qsa history backup failed");
+        }
+    }
     int32_t tok = token;
     const float * h = static_cast<const float *>(mtp_pending_);
     for (int64_t i = 0; i < k; ++i) {

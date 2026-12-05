@@ -357,6 +357,27 @@ private:
     // A verification's QSA state: back to the pre-verification one, then the
     // accepted prefix re-pooled from its saved raw keys (#573).
     bool qsa_commit(const int64_t accepted);
+    // The MTP block's own indexer (#573): same pooled/selected machinery, one
+    // layer and the MTP cache's full-window case (positions == rows).  It only
+    // shapes drafts; the trunk verification decides every token.
+    bool mtp_qsa_forward(const LayerWeights & L, int64_t T, int64_t pos0, bool select);
+    void mtp_qsa_reset();
+    bool mtp_qsa_ = false;
+    int64_t mtp_qsa_blocks_ = 0;
+    int64_t mtp_qsa_stride_ = 0;
+    void * mtp_qsa_pool_ = nullptr;
+    void * mtp_qsa_raw_ = nullptr;
+    void * mtp_qsa_q_ = nullptr;
+    void * mtp_qsa_scores_ = nullptr;
+    void * mtp_qsa_mask_ = nullptr;
+    int64_t mtp_qsa_raw_pos0_ = 0;
+    int64_t mtp_qsa_hist_ = 0;
+    const uint64_t * mtp_qsa_cur_ = nullptr;
+    int64_t mtp_qsa_cur_stride_ = 0;
+    void * mtp_qsa_bak_ = nullptr;  // (3 + kQsaSpecRows) x 128 f32: the draft start
+    bool mtp_qsa_bak_valid_ = false;
+    int64_t mtp_qsa_bak_pos0_ = 0;
+    int64_t mtp_qsa_bak_hist_ = 0;
 
     // The mixture-of-experts FFN (#493): the routed experts and the shared one,
     // accumulated into cur_ for all T tokens. The routed gate runs once per

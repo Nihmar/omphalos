@@ -726,6 +726,24 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         if (h_.qwen4()) {
             // hc * T rows of [e_norm; h_norm], f16
             alloc(&mtp_cat_, (size_t) T * h_.hc * 2 * ne * 2);
+            // The MTP indexer only works while its cache maps positions to
+            // rows one to one (mtp_window_ == 0, contexts <= 2*window + sinks).
+            mtp_qsa_ = env_.mtp_qsa && mtp_window_ == 0 && mtp_L_.index_q.t != nullptr &&
+                       mtp_L_.index_k.t != nullptr && mtp_L_.index_q_norm != nullptr &&
+                       mtp_L_.index_k_norm != nullptr && h_.indexer_n_head > 0 &&
+                       h_.compress_ratio.size() > (size_t) h_.n_layer &&
+                       h_.compress_ratio[(size_t) h_.n_layer] > 1;
+            if (mtp_qsa_) {
+                const int64_t kpool = h_.compress_ratio[(size_t) h_.n_layer];
+                mtp_qsa_blocks_ = (kvcap + kpool - 1) / kpool + 1;
+                mtp_qsa_stride_ = (mtp_qsa_blocks_ + 63) / 64;
+                alloc(&mtp_qsa_pool_, (size_t) mtp_qsa_blocks_ * 128 * 4);
+                alloc(&mtp_qsa_raw_, (size_t) (T + 3) * 128 * 4);
+                alloc(&mtp_qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
+                alloc(&mtp_qsa_scores_, (size_t) T * mtp_qsa_blocks_ * 4);
+                alloc(&mtp_qsa_mask_, (size_t) T * mtp_qsa_stride_ * 8);
+                alloc(&mtp_qsa_bak_, (size_t) (3 + kQsaSpecRows) * 128 * 4);
+            }
         }
         if (hipMemset(mtp_pending_, 0, (size_t) hs * 4) != hipSuccess) {
             throw std::runtime_error("cannot clear the MTP h");
@@ -1093,6 +1111,7 @@ bool Runner::reset_sequence() {
     if (h_.qwen4()) {
         ple_reset();
         qsa_reset();
+        mtp_qsa_reset();
     }
     if (dfl_tags_ != nullptr && hipMemsetAsync(dfl_tags_, 0xFF, (size_t) dfl_swa_ * 4, nullptr) != hipSuccess) {
         return fail("reset: drafter ring failed");
@@ -1728,6 +1747,10 @@ void Runner::resolve_layers() {
             mtp_head_gamma_ = resolve_f32(p + "nextn.hc_head_norm.weight");
             mtp_head_down_ = resolve(p + "nextn.hc_head_down.weight");
             mtp_head_up_ = resolve(p + "nextn.hc_head_up.weight");
+            L.index_q = resolve(p + "indexer.q_proj.weight");
+            L.index_k = resolve(p + "indexer.k_proj.weight");
+            L.index_q_norm = resolve_f32(p + "indexer.q_norm.weight");
+            L.index_k_norm = resolve_f32(p + "indexer.k_norm.weight");
         } else {
             L.attn_norm = resolve_f32(p + "attn_norm.weight");
             L.post_norm = resolve_f32(p + "post_attention_norm.weight");

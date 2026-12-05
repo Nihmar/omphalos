@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B (qwen4exp): first end-to-end numbers (#573)
 
-engine: feat/573-qwen4exp `11b60a9` (QSA 85227cd + the per-forward state fix 11b60a9, MTP
-9bcd589, page-cache fix fecfccb).
+engine: feat/573-qwen4exp (`11b60a9` plus the `OMPH_MTP_QSA` control; QSA 85227cd + the
+per-forward state fix 11b60a9, MTP 9bcd589, page-cache fix fecfccb).
 RX 9060 XT 16 GB, desktop active, ROCm 7.16 (the `LD_PRELOAD` 32-byte malloc workaround,
 the runtime's first-launch vmovdqa fault).  llama.cpp reference: `8ebee8b`.
 
@@ -33,9 +33,15 @@ of the eleven layers).
 
 | context | plain | MTP | MTP steps, drafts kept |
 |---|---:|---:|---|
-| 5 tokens | 18.0 | **12.16** (82 t/s) | 34 steps, 65 / 102 |
-| 512 | 18.2 | **13.11** (76 t/s) | 11 steps, 22 / 33 |
-| 12,429 | 23.2-24.1 | 25.15 (40 t/s) | 4 steps, 5 / 12 |
+| 5 tokens | 18.0 | **10.77** (93 t/s) | 34 steps, 65 / 102 |
+| 512 | 18.2 | **12.00** (83 t/s) | 11 steps, 22 / 33 |
+| 12,429 | 23.2-24.1 | 24.82 (40 t/s) | 4 steps, 5 / 12 |
+
+The MTP layer's own indexer (`OMPH_MTP_QSA=1`, a separate pooled state over the MTP input,
+selection and mask, the same kernels) was tried and **not adopted**: at 12,429 tokens it gives
+30.6 ms/token and 4 / 15 drafts against 24.8 and 5 / 12 for the dense drafter; at <= 512 tokens
+all blocks are selected, so it only adds the indexer work.  Its output is still identical to
+plain greedy (the trunk verifies the drafts).  The switch is kept as the control.
 
 MTP output is token-for-token identical to plain greedy in every cell (also 100 tokens at the
 short prompt and 8 at 12k, the latter with partial acceptance exercising the QSA rollback).
