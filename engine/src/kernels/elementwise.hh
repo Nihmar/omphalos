@@ -86,4 +86,31 @@ bool ple_conv_add(const float * padded, const float * w, const float * hidden,
                   const float * gated, float * out, int64_t tokens, int64_t hist,
                   int64_t channels, int64_t kern, int64_t dil, hipStream_t stream);
 
+// --- qwen4exp helpers ---
+
+// out[t, s*ne + d] = x[t*ne + d] for every stream: the embedding replicated
+// into the hyper-connection residual.
+bool hc_broadcast(const float * x, float * out, int64_t tokens, int64_t ne, int64_t hc,
+                  hipStream_t stream);
+
+// out[i] = x[i] * scale, then (silu) out = v / (1 + exp(-v)) when `silu`.
+bool scale_f32(const float * x, float * out, int64_t n, float scale, bool silu,
+               hipStream_t stream);
+
+// out[t*hc + s] = scale * sum over d of a[t, s*ne + d] * b[t, s*ne + d]: the
+// per-stream dot of the per-layer embedding's key and query.
+bool hc_dot(const float * a, const float * b, float * out, int64_t tokens, int64_t ne,
+            int64_t hc, float scale, hipStream_t stream);
+
+// out[t, s*ne + d] = v[t*ne + d] * gate[t*hc + s]: the value broadcast over
+// the streams and gated.
+bool ple_broadcast_gate(const float * v, const float * gate, float * out, int64_t tokens,
+                        int64_t ne, int64_t hc, hipStream_t stream);
+
+// out[t*hc + s] = (1/hc) * sum over d of w[s*hc_dim + d] * x[t*hc_dim + d]:
+// the hyper-connection inject projection, f32 weights (the source's 4 rows are
+// too few for a tile GEMM).
+bool hc_project(const float * w, const float * x, float * out, int64_t tokens,
+                int64_t hc_dim, int64_t hc, hipStream_t stream);
+
 } // namespace omph::kernels

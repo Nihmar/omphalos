@@ -100,6 +100,27 @@ class Runner {
         const void * const * shexp_gu = nullptr;
         const float * ffn_gate_inp_shexp = nullptr;     // [n_embd]
         Mat ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
+        // --- qwen4exp (#573) ---
+        // Hyper-connections: `hc` residual streams, mixed through a low-rank
+        // pair. hc_attn_norm / hc_ffn_norm are the grouped gammas ([ne, hc]).
+        const float * hc_attn_norm = nullptr;
+        const float * hc_ffn_norm = nullptr;
+        Mat hc_attn_down, hc_attn_up;
+        Mat hc_ffn_down, hc_ffn_up;
+        // The inject rows (hc = 4) are dequantized to f32 at load: too few
+        // rows for the tile GEMMs (#573).
+        const float * hc_attn_inject = nullptr;
+        const float * hc_ffn_inject = nullptr;
+        // Per-layer embeddings (the layer in h_.ple_layers)
+        Mat ple_key, ple_value;
+        const float * ple_norm_key = nullptr;
+        const float * ple_norm_query = nullptr;
+        const float * ple_norm_conv = nullptr;
+        const float * ple_conv_w = nullptr;
+        // QSA indexer (the full-attention layers with a compress ratio)
+        Mat index_q, index_k;
+        const float * index_q_norm = nullptr;
+        const float * index_k_norm = nullptr;
     };
 
 public:
@@ -306,6 +327,27 @@ private:
 
     bool gdn_layer(const int64_t il, const LayerWeights & L, const int64_t T);
 
+    // --- qwen4exp (#573) ---
+    // One hyper-connection mix: xn = grouped_norm(res, gamma); lo = silu(down
+    // @ xn / hc); gate = up @ lo; mixed = mean over the streams of
+    // xn * sigmoid(gate); inj = inject @ xn / hc. `mixed` is T x ne, `inj` T x hc.
+    bool hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject,
+                const int64_t T, float * mixed, float * inj);
+    // res[t, s*ne + d] += blk[t*ne + d] * 2 * sigmoid(inj[t*hc + s]).
+    bool hc_combine(const int64_t T, const float * blk, const float * inj);
+    // The per-layer embedding of layer il: res_hc += gated + conv(gated).
+    bool ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0,
+                   const std::vector<int32_t> & toks);
+    // The final hyper-connection head (the output norm), into `mixed` (T x ne).
+    bool hc_head_mix(const int64_t T, float * mixed);
+    // The PLE table's rows for this forward, dequantized into ple_emb (T x
+    // n_heads*head_dim).
+    bool ple_gather(const std::vector<int32_t> & toks, int64_t T, int64_t pos0);
+    // The PLE conv history: reset at a new sequence, roll back after a
+    // verification (the padded buffer still holds its rows).
+    void ple_reset();
+    bool ple_commit(const int64_t accepted);
+
     // The mixture-of-experts FFN (#493): the routed experts and the shared one,
     // accumulated into cur_ for all T tokens. The routed gate runs once per
     // call, the experts one at a time (their weights are contiguous slices of
@@ -488,6 +530,38 @@ private:
     std::vector<LayerWeights> layers_;  // resolved at load, by resolve_layers()
     Mat head_;
     const float * out_norm_ = nullptr;
+    // --- qwen4exp (#573) ---
+    // The final hyper-connection head replaces output_norm (there is none).
+    const float * hc_head_norm_ = nullptr;
+    Mat hc_head_down_, hc_head_up_;
+    // Hyper-connection scratch (the mix's lo / gate), allocated at load.
+    void * xn_ = nullptr;      // T x hc*ne: the grouped norm
+    void * hcg_ = nullptr;     // T x hc*ne: the up projection's gate
+    void * hclo_ = nullptr;    // T x hc_low_rank
+    void * hcinj_ = nullptr;   // T x hc
+    void * mixed_ = nullptr;   // T x ne: the mixed stream
+    // The per-layer embedding table stays in the file (10.7 GiB): one gather
+    // of n_heads rows per token, read on demand (page cache) and dequantized.
+    const omph::gguf::TensorInfo * ple_tb_ = nullptr;
+    int64_t ple_row_bytes_ = 0;
+    uint32_t ple_type_ = 0;
+    void * ple_host_ = nullptr;      // pinned: the gathered quantized rows
+    int64_t ple_cap_rows_ = 0;       // how many rows ple_host_ holds
+    std::vector<int32_t> ple_rows_;  // the table rows of this forward
+    void * hcx16_ = nullptr;         // T x hc*ne f16: the mix's input
+    void * ple_norm_ = nullptr;      // T x hc*ne: the conv input
+    void * ple_pad_ = nullptr;       // (hist + T) x hc*ne: the conv input + history
+    void * ple_state_ = nullptr;     // hist x hc*ne: the conv history (persistent)
+    int64_t ple_pad_rows_ = 0;       // the rows ple_pad_ holds
+    int64_t ple_hist_ = 0;           // the history rows = (conv_kernel - 1) * ngram
+    std::vector<int32_t> ple_prev_;  // the last n_gram-1 tokens, oldest first
+    int64_t ple_prev_pos_ = -1;      // the position after the last of them
+    bool ple_pending_ = false;       // a verification's PLE state awaits commit
+    std::vector<int32_t> ple_pending_toks_;
+    int64_t ple_pending_pos_ = 0;
+    int64_t ple_prev_token(const std::vector<int32_t> & toks, int64_t i, int64_t pos0,
+                           int64_t s) const;
+    bool ple_allocated_ = false;
     uint32_t embd_type_ = 0;
     int64_t embd_row_bytes_ = 0;
     Scratch scratch_;

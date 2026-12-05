@@ -39,6 +39,7 @@ add_library(omphalos SHARED
     src/model/runner.cc
     src/model/forward.cc
     src/model/layers.cc
+    src/model/qwen4.cc
     src/model/dispatch.cc
     src/model/mtp.cc
     src/model/dflash.cc

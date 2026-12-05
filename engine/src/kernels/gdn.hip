@@ -211,8 +211,8 @@ __global__ __launch_bounds__(256) void delta_step_kernel(const GdnStep a) {
         const float inv =
             1.0f / sqrtf((wsq[0] + wsq[1] + wsq[2] + wsq[3]) / (float) kDeltaS + a.eps_norm);
         const float zn = a.z[h * kDeltaS + col];
-        a.out16[h * kDeltaS + col] =
-            __float2half(ov * inv * a.norm_w[col] * (zn / (1.0f + expf(-zn))));
+        const float g = a.z_sigmoid ? 1.0f / (1.0f + expf(-zn)) : zn / (1.0f + expf(-zn));
+        a.out16[h * kDeltaS + col] = __float2half(ov * inv * a.norm_w[col] * g);
     }
 }
 
@@ -393,8 +393,8 @@ __global__ __launch_bounds__(256) void delta_chunk_kernel(GdnStep a) {
             const float inv =
                 1.0f / sqrtf((wsq[0] + wsq[1] + wsq[2] + wsq[3]) / (float) kDeltaS + a.eps_norm);
             const float zn = a.z[h * kDeltaS + col];
-            a.out16[h * kDeltaS + col] =
-                __float2half(ov * inv * a.norm_w[col] * (zn / (1.0f + expf(-zn))));
+            const float g = a.z_sigmoid ? 1.0f / (1.0f + expf(-zn)) : zn / (1.0f + expf(-zn));
+            a.out16[h * kDeltaS + col] = __float2half(ov * inv * a.norm_w[col] * g);
         }
     }
     __half * S_out = a.state_out != nullptr ? a.state_out + h * kDeltaS * kDeltaS : S;
@@ -684,8 +684,8 @@ __global__ __launch_bounds__(kDeltaS) void delta_post_kernel(const GdnStep a, co
     const float inv =
         1.0f / sqrtf((wsq[0] + wsq[1] + wsq[2] + wsq[3]) / (float) kDeltaS + a.eps_norm);
     const float zn = a.z[(t * heads + h) * kDeltaS + col];
-    a.out16[(t * heads + h) * kDeltaS + col] =
-        __float2half(ov * inv * a.norm_w[col] * (zn / (1.0f + expf(-zn))));
+    const float g = a.z_sigmoid ? 1.0f / (1.0f + expf(-zn)) : zn / (1.0f + expf(-zn));
+    a.out16[(t * heads + h) * kDeltaS + col] = __float2half(ov * inv * a.norm_w[col] * g);
 }
 
 

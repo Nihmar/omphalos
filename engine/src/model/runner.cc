@@ -35,6 +35,11 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     if (!file_.omph()) {
         throw std::runtime_error(path + " is not an .omph file: convert the GGUF with omph-convert (#178)");
     }
+    if (mtp_ && h_.qwen4()) {
+        // The qwen4exp MTP block is a hyper-connection block of its own (#573,
+        // milestone 4); until it runs, drafting cannot use it.
+        throw std::runtime_error("qwen4exp: MTP drafting is not implemented yet (#573)");
+    }
     if (!dflash.empty()) {  // the DFlash2 drafter (#245): its tensors join the weight image
         dft_file_ = std::make_unique<omph::gguf::File>(dflash);
         if (!dft_file_->omph()) {
@@ -99,6 +104,11 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                    n.find(".ffn_down_exps.") != std::string::npos;
         };
         const auto aligned = [](const uint64_t bytes) { return ((size_t) bytes + 255) & ~(size_t) 255; };
+        // qwen4exp's per-layer embedding table: 10.7 GiB read a few rows at a
+        // time, never part of the weight image (#573).
+        const auto is_ple_table = [](const std::string & n) {
+            return n == "per_layer_token_embd.weight";
+        };
         // The residency plan: a MoE model whose experts do not fit keeps a
         // prefix of them in pinned host memory the kernels read over PCIe
         // (#495). OMPH_MOE_HOST_MIB sets the budget; the default is what it
@@ -109,7 +119,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
             int64_t total_bytes = 0;
             int64_t expert_bytes = 0;
             for (const auto & [f, tp] : all) {
-                if (f != &file_ || !in_stack(tp->name)) {
+                if (f != &file_ || !in_stack(tp->name) || is_ple_table(tp->name)) {
                     continue;
                 }
                 total_bytes += (int64_t) aligned(tp->stored);
@@ -228,6 +238,16 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                 }
                 embd_host_ = mem_.host((size_t) t.nbytes, "cannot allocate the host embedding");
                 file_.read_data(t, 0, embd_host_, (size_t) t.nbytes);
+                continue;
+            }
+            if (f == &file_ && is_ple_table(t.name)) {
+                // read on demand (see ple_gather): its row bytes are the GGUF's
+                if (t.layout != omph::gguf::kLayoutGguf || t.ne.size() != 2) {
+                    throw std::runtime_error("per_layer_token_embd.weight is not a 2-D GGUF tensor");
+                }
+                ple_tb_ = &t;
+                ple_type_ = t.type;
+                ple_row_bytes_ = (int64_t) (t.nbytes / t.ne[1]);
                 continue;
             }
             if (t.layout == omph::gguf::kLayoutGguf && (t.type == 2 || t.type == 8 || t.type == 11 || t.type == 13)) {
@@ -423,11 +443,35 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     // type without a decoder ever needs it.
     scratch_bytes_ = scratch_bytes;
     const auto alloc = [&](void ** p, const size_t bytes) { *p = mem_.device(bytes); };
-    alloc(&x_, T * ne * 4);
+    alloc(&x_, T * ne * (h_.qwen4() ? h_.hc : 1) * 4);
     alloc(&cur_, T * ne * 4);
     alloc(&resid_, T * ne * 4);
     alloc(&blk_, T * ne * 4);
     alloc(&h16_, T * ne * 2);
+    if (h_.qwen4()) {
+        // Hyper-connections (#573): the grouped norm's f16 input, the up
+        // projection's gate, the low-rank pair's input and the scatter weights.
+        alloc(&xn_, T * h_.hc * ne * 4);
+        alloc(&hcg_, T * h_.hc * ne * 4);
+        alloc(&hclo_, T * h_.hc_low_rank * 4);
+        alloc(&hcinj_, T * h_.hc * 4);
+        alloc(&mixed_, T * ne * 4);
+        alloc(&hcx16_, T * h_.hc * ne * 2);
+        // the per-layer embedding's temporaries (the conv padding fits the batch)
+        alloc(&ple_norm_, T * h_.hc * ne * 4);
+        ple_hist_ = (h_.ple_conv_kernel - 1) * h_.ple_ngram;
+        ple_pad_rows_ = ple_hist_ + T;
+        alloc(&ple_pad_, ple_pad_rows_ * h_.hc * ne * 4);
+        alloc(&ple_state_, ple_hist_ * h_.hc * ne * 4);
+        if (hipMemset(ple_state_, 0, (size_t) ple_hist_ * h_.hc * ne * 4) != hipSuccess) {
+            throw std::runtime_error("cannot zero the per-layer embedding state");
+        }
+        ple_cap_rows_ = T * h_.ple_n_heads;
+        ple_rows_.assign((size_t) ple_cap_rows_, 0);
+        ple_host_ = mem_.host((size_t) std::max<int64_t>(ple_cap_rows_, 1) * (size_t) ple_row_bytes_,
+                              "cannot allocate the PLE gather buffer");
+        ple_allocated_ = true;
+    }
     alloc(&fused_, T * fused * 4);
     alloc(&z_, T * ssm_v * 4);
     alloc(&q_, T * attn_q * 4);
@@ -1006,6 +1050,9 @@ Runner::HostStage * Runner::host_stage(const int64_t il) {
 }
 
 bool Runner::reset_sequence() {
+    if (h_.qwen4()) {
+        ple_reset();
+    }
     if (dfl_tags_ != nullptr && hipMemsetAsync(dfl_tags_, 0xFF, (size_t) dfl_swa_ * 4, nullptr) != hipSuccess) {
         return fail("reset: drafter ring failed");
     }
@@ -1462,10 +1509,78 @@ void Runner::resolve_layers() {
         const std::string p = "blk." + std::to_string(il) + ".";
         LayerWeights & L = layers_[(size_t) il];
         L.recurrent = file_.tensor(p + "ssm_a") != nullptr;
-        L.attn_norm = resolve_f32(p + "attn_norm.weight");
-        L.post_norm = resolve_f32(p + "post_attention_norm.weight");
-        if (L.attn_norm == nullptr || L.post_norm == nullptr) {
-            throw std::runtime_error("missing layer norms in " + p);
+        if (h_.qwen4()) {
+            // qwen4exp has no layer norms: hyper-connections wrap every
+            // sub-layer and the final head (#573).
+            L.hc_attn_norm = resolve_f32(p + "hc_attn_norm.weight");
+            L.hc_ffn_norm = resolve_f32(p + "hc_ffn_norm.weight");
+            L.hc_attn_down = resolve(p + "hc_attn_down.weight");
+            L.hc_attn_up = resolve(p + "hc_attn_up.weight");
+            L.hc_ffn_down = resolve(p + "hc_ffn_down.weight");
+            L.hc_ffn_up = resolve(p + "hc_ffn_up.weight");
+            const Mat ai = resolve(p + "hc_attn_inject.weight");
+            const Mat fi = resolve(p + "hc_ffn_inject.weight");
+            // The inject rows are dequantized to f32 once: 4 rows is below the
+            // tile GEMM's minimum (#573).
+            const auto inject_f32 = [&](const Mat & m) -> const float * {
+                if (m.t->type == 0) {
+                    return static_cast<const float *>(m.dev);
+                }
+                float * w = static_cast<float *>(mem_.device((size_t) numel(*m.t) * 4));
+                if (!omph::kernels::dequantize(m.t->type, m.dev, w, numel(*m.t), false, nullptr)) {
+                    throw std::runtime_error("cannot dequantize the inject rows in " + p);
+                }
+                return w;
+            };
+            if (L.hc_attn_norm == nullptr || L.hc_ffn_norm == nullptr ||
+                L.hc_attn_down.t == nullptr || L.hc_attn_up.t == nullptr ||
+                L.hc_ffn_down.t == nullptr || L.hc_ffn_up.t == nullptr ||
+                ai.t == nullptr || fi.t == nullptr) {
+                throw std::runtime_error("hyper-connection tensors missing in " + p);
+            }
+            L.hc_attn_inject = inject_f32(ai);
+            L.hc_ffn_inject = inject_f32(fi);
+            if (h_.is_ple(il)) {
+                L.ple_key = resolve(p + "ple_key.weight");
+                L.ple_value = resolve(p + "ple_value.weight");
+                L.ple_norm_key = resolve_f32(p + "ple_norm_key.weight");
+                L.ple_norm_query = resolve_f32(p + "ple_norm_query.weight");
+                L.ple_norm_conv = resolve_f32(p + "ple_norm_conv.weight");
+                const Mat conv = resolve(p + "ple_conv1d.weight");
+                if (L.ple_key.t == nullptr || L.ple_value.t == nullptr ||
+                    L.ple_norm_key == nullptr || L.ple_norm_query == nullptr ||
+                    L.ple_norm_conv == nullptr || conv.t == nullptr || ple_tb_ == nullptr) {
+                    throw std::runtime_error("per-layer embedding tensors missing in " + p);
+                }
+                if (conv.t->type == 0) {
+                    L.ple_conv_w = static_cast<const float *>(conv.dev);
+                } else {
+                    // the GGUF keeps the conv kernel as F16; the kernel reads f32,
+                    // and f16 -> f32 is exact (#573)
+                    float * wf = static_cast<float *>(mem_.device((size_t) numel(*conv.t) * 4));
+                    if (!omph::kernels::dequantize(conv.t->type, conv.dev, wf, numel(*conv.t), false,
+                                                   nullptr)) {
+                        throw std::runtime_error("cannot dequantize " + p + "ple_conv1d.weight");
+                    }
+                    L.ple_conv_w = wf;
+                }
+            }
+            if (!L.recurrent && il < (int64_t) h_.compress_ratio.size() && h_.compress_ratio[(size_t) il] > 0) {
+                L.index_q = resolve(p + "indexer.q_proj.weight");
+                L.index_k = resolve(p + "indexer.k_proj.weight");
+                L.index_q_norm = resolve_f32(p + "indexer.q_norm.weight");
+                L.index_k_norm = resolve_f32(p + "indexer.k_norm.weight");
+                if (L.index_q.t == nullptr || L.index_k.t == nullptr ||
+                    L.index_q_norm == nullptr || L.index_k_norm == nullptr) {
+                    throw std::runtime_error("QSA indexer tensors missing in " + p);
+                }
+            }
+        } else {
+            L.attn_norm = resolve_f32(p + "attn_norm.weight");
+            L.post_norm = resolve_f32(p + "post_attention_norm.weight");
+            if (L.attn_norm == nullptr || L.post_norm == nullptr) {
+                throw std::runtime_error("missing layer norms in " + p);
+            }
         }
         if (h_.moe()) {
             // The routed experts' weights are a flat block array per tensor
@@ -1497,17 +1612,32 @@ void Runner::resolve_layers() {
             L.conv_w = resolve_f32(p + "ssm_conv1d.weight");
             const Mat wb = resolve(p + "ssm_beta.weight");
             const Mat wa = resolve(p + "ssm_alpha.weight");
-            const bool ab_f32 = wb.t->type == 0 && wa.t->type == 0;
             if (L.dt_bias == nullptr || L.ssm_a == nullptr || L.ssm_norm == nullptr ||
                 L.conv_w == nullptr || wb.t == nullptr || wa.t == nullptr ||
-                wb.t->type != wa.t->type || (wb.t->type != 30 && !ab_f32)) {
+                wb.t->type != wa.t->type) {
                 throw std::runtime_error("delta-net tensors missing in " + p +
-                                         " (ssm_beta / ssm_alpha must be BF16, or both F32: "
-                                         "the F32 dot lands in #493)");
+                                         " (ssm_beta / ssm_alpha)");
             }
-            L.w_beta = static_cast<const uint16_t *>(wb.dev);
-            L.w_alpha = static_cast<const uint16_t *>(wa.dev);
-            L.ssm_ab_f32 = ab_f32;
+            if (wb.t->type == 0 || wb.t->type == 30) {
+                L.w_beta = static_cast<const uint16_t *>(wb.dev);
+                L.w_alpha = static_cast<const uint16_t *>(wa.dev);
+                L.ssm_ab_f32 = wb.t->type == 0;
+            } else {
+                // qwen4exp's pair is Q8_0 (#573): the delta rule reads f32, so
+                // dequantize both once at load, exactly (Q8_0 -> f32 is lossless)
+                const int64_t nb = numel(*wb.t);
+                const int64_t na = numel(*wa.t);
+                float * b = static_cast<float *>(mem_.device((size_t) nb * 4));
+                float * a = static_cast<float *>(mem_.device((size_t) na * 4));
+                if (!omph::kernels::dequantize(wb.t->type, wb.dev, b, nb, false, nullptr) ||
+                    !omph::kernels::dequantize(wa.t->type, wa.dev, a, na, false, nullptr) ||
+                    hipDeviceSynchronize() != hipSuccess) {
+                    throw std::runtime_error("cannot dequantize ssm_beta / ssm_alpha in " + p);
+                }
+                L.w_beta = reinterpret_cast<const uint16_t *>(b);
+                L.w_alpha = reinterpret_cast<const uint16_t *>(a);
+                L.ssm_ab_f32 = true;
+            }
             L.attn_qkv = resolve(p + "attn_qkv.weight");
             L.attn_gate = resolve(p + "attn_gate.weight");
             L.ssm_out = resolve(p + "ssm_out.weight");
@@ -1560,10 +1690,23 @@ void Runner::resolve_layers() {
             throw std::runtime_error("the model has no complete MTP block (" + p + "nextn.*)");
         }
     }
+    if (h_.qwen4() && hipDeviceSynchronize() != hipSuccess) {
+        throw std::runtime_error("qwen4exp: the load-time dequantizations failed");
+    }
     head_ = resolve("output.weight");
     out_norm_ = resolve_f32("output_norm.weight");
+    if (h_.qwen4()) {
+        hc_head_norm_ = resolve_f32("output_hc_norm.weight");
+        hc_head_down_ = resolve("output_hc_down.weight");
+        hc_head_up_ = resolve("output_hc_up.weight");
+        if (hc_head_norm_ == nullptr || hc_head_down_.t == nullptr || hc_head_up_.t == nullptr) {
+            throw std::runtime_error("the final hyper-connection head is missing "
+                                     "(output_hc_norm / output_hc_down / output_hc_up)");
+        }
+    }
     const omph::gguf::TensorInfo * te = file_.tensor("token_embd.weight");
-    if (head_.t == nullptr || out_norm_ == nullptr || te == nullptr || embd_host_ == nullptr) {
+    if (head_.t == nullptr || te == nullptr || embd_host_ == nullptr ||
+        (out_norm_ == nullptr && hc_head_norm_ == nullptr)) {
         throw std::runtime_error("output.weight / output_norm / token_embd missing");
     }
     embd_type_ = te->type;
@@ -1945,6 +2088,9 @@ bool Runner::commit(const int64_t accepted, const int64_t drafts_accepted) {
     const int64_t T = verify_tokens_;
     if (T == 0 || accepted < 1 || accepted > T) {
         return fail("commit: no verification, or accepted out of range");
+    }
+    if (h_.qwen4() && !ple_commit(accepted)) {
+        return false;
     }
     if ((int64_t) last_toks_.size() >= accepted) {
         observe_draft(last_toks_.data(), accepted);  // the verified tokens kept

@@ -77,6 +77,10 @@ struct Out {
     uint64_t row0 = 0;
     uint64_t rows = 0;  // 0: every row of src
     std::vector<uint64_t> ne;  // the output's dimensions (ne[1] == rows)
+    // Keep the rows' GGUF bytes instead of the engine layout: the engine
+    // dequantizes this tensor to f32 at load (qwen4exp's Q8_0 beta / alpha,
+    // #573).
+    bool raw = false;
 };
 
 uint64_t meta_u64(const gguf::File & f, const std::string & key, const uint64_t fallback = 0) {
@@ -127,6 +131,10 @@ void split_tensor(const gguf::File & src, const gguf::TensorInfo & t, std::vecto
             const int64_t lr = (int64_t) meta_u64(src, ssm + "hyper_connection.low_rank");
             const std::string prefix = t.name.substr(0, t.name.size() - merged.size()) + "." + which + "_";
             if (split(prefix, "down.weight", lr, "inject.weight", hc)) {
+                // the inject rows are fewer than a tile (hc = 4): keep them as
+                // GGUF blocks, which the legacy Q8_0 GEMV reads (the tiled
+                // layouts need a multiple of 16 rows)
+                out[out.size() - 1].raw = true;
                 return;
             }
         }
@@ -147,6 +155,11 @@ void split_tensor(const gguf::File & src, const gguf::TensorInfo & t, std::vecto
         const int64_t n_vh = (int64_t) meta_u64(src, ssm + "ssm.time_step_rank");
         const std::string prefix = t.name.substr(0, t.name.size() - ba.size()) + ".";
         if (split(prefix, "ssm_beta.weight", n_vh, "ssm_alpha.weight", n_vh)) {
+            // the delta rule reads both as f32 (or BF16) weights; a quantized
+            // pair stays in its GGUF blocks so the loader can dequantize it
+            // exactly (#573)
+            out[out.size() - 2].raw = true;
+            out[out.size() - 1].raw = true;
             return;
         }
     }
@@ -183,7 +196,7 @@ ConvertStats convert_to_omph(const std::string & in_path, const std::string & ou
         const gguf::TensorInfo & t = *o.src;
         const int64_t k = (int64_t) t.ne[0];
         const int64_t rows = o.rows > 0 ? (int64_t) o.rows : quant_rows(t.type, k, t.nbytes);
-        const uint32_t layout = rows > 0 ? engine_layout(t.type, rows) : 0;
+        const uint32_t layout = rows > 0 && !o.raw ? engine_layout(t.type, rows) : 0;
         // the token embedding and qwen4exp's per-layer embedding table stay as
         // they are: the engine gathers their rows on the host
         const bool gather = t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight";
