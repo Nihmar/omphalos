@@ -130,7 +130,7 @@ bool Runner::ple_gather(const std::vector<int32_t> & toks, const int64_t T, cons
     for (int64_t r = 0; r < n_rows; ++r) {
         file_.read_data(*ple_tb_, (size_t) ple_rows_[(size_t) r] * (size_t) ple_row_bytes_,
                         static_cast<uint8_t *>(ple_host_) + (size_t) r * (size_t) ple_row_bytes_,
-                        (size_t) ple_row_bytes_);
+                        (size_t) ple_row_bytes_, false);
     }
     if (!omph::kernels::dequantize(ple_type_, ple_host_, cur_, n_rows * h_.ple_head_dim, false,
                                    nullptr)) {

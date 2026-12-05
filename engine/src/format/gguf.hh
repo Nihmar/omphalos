@@ -115,7 +115,14 @@ public:
     // not through the mapping (#558): the pages land in the page cache only,
     // unmapped and reclaimable, so a load does not hold the whole file in its
     // RSS next to what it copies the data into. Throws on a short read.
-    void read_data(const TensorInfo & t, uint64_t from, void * dst, size_t n) const;
+    // `drop`: evict the pages just read (the weights are copied into pinned
+    // memory, so the page cache is pure overhead on a 32 GiB .omph; #573).
+    void read_data(const TensorInfo & t, uint64_t from, void * dst, size_t n,
+                   bool drop = false) const;
+    // Tell the kernel not to read ahead this tensor (#573): the per-layer
+    // embedding table is read a few 72-byte rows at a time, and the default
+    // readahead turned a 12k-token prefill into tens of GiB of page cache.
+    void advise_random(const TensorInfo & t) const;
 
 private:
     // A split GGUF keeps its tensor table and data per shard (#573). Shard 0

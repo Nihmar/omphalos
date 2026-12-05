@@ -186,6 +186,15 @@ uint64_t type_nbytes(uint32_t type, const std::vector<uint64_t> & ne) {
     return n;
 }
 
+void File::advise_random(const TensorInfo & t) const {
+    if (t.shard >= shards_.size() || shards_[t.shard].fd < 0) {
+        return;
+    }
+    const Shard & s = shards_[t.shard];
+    (void) ::posix_fadvise(s.fd, (off_t) (s.data_offset + t.offset), (off_t) t.stored,
+                           POSIX_FADV_RANDOM);
+}
+
 void File::release_data() const {
     const size_t page = (size_t) ::sysconf(_SC_PAGESIZE);
     for (const Shard & s : shards_) {
@@ -193,6 +202,9 @@ void File::release_data() const {
         if (from < s.size) {
             (void) ::madvise(const_cast<uint8_t *>(s.base) + from, s.size - from, MADV_DONTNEED);
         }
+        // The weight reads already drop their own pages (read_data's `drop`,
+        // #573): a whole-file DONTNEED here would also evict the per-layer
+        // embedding table, whose rows are read on demand during prefill.
     }
 }
 
@@ -476,7 +488,8 @@ const uint8_t * File::tensor_data(const TensorInfo & t) const {
     return s.base + s.data_offset + t.offset;
 }
 
-void File::read_data(const TensorInfo & t, const uint64_t from, void * dst, size_t n) const {
+void File::read_data(const TensorInfo & t, const uint64_t from, void * dst, size_t n,
+                     const bool drop) const {
     if (t.shard >= shards_.size()) {
         fail("tensor " + t.name + " names an unknown shard");
     }
@@ -486,6 +499,8 @@ void File::read_data(const TensorInfo & t, const uint64_t from, void * dst, size
     if (at + n > s.size) {
         fail("read past the end of the file: " + t.name);
     }
+    const uint64_t start = at;
+    const size_t total = n;
     while (n > 0) {
         const ssize_t r = ::pread(s.fd, d, n, (off_t) at);
         if (r < 0 && errno == EINTR) {
@@ -497,6 +512,9 @@ void File::read_data(const TensorInfo & t, const uint64_t from, void * dst, size
         d += r;
         at += (uint64_t) r;
         n -= (size_t) r;
+    }
+    if (drop && s.fd >= 0) {
+        (void) ::posix_fadvise(s.fd, (off_t) start, (off_t) total, POSIX_FADV_DONTNEED);
     }
 }
 

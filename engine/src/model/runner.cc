@@ -247,7 +247,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     throw std::runtime_error("token_embd.weight is not stored in the GGUF layout");
                 }
                 embd_host_ = mem_.host((size_t) t.nbytes, "cannot allocate the host embedding");
-                file_.read_data(t, 0, embd_host_, (size_t) t.nbytes);
+                file_.read_data(t, 0, embd_host_, (size_t) t.nbytes, true);
                 continue;
             }
             if (f == &file_ && is_ple_table(t.name)) {
@@ -258,6 +258,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                 ple_tb_ = &t;
                 ple_type_ = t.type;
                 ple_row_bytes_ = (int64_t) (t.nbytes / t.ne[1]);
+                file_.advise_random(t);
                 continue;
             }
             if (t.layout == omph::gguf::kLayoutGguf && (t.type == 2 || t.type == 8 || t.type == 11 || t.type == 13)) {
@@ -361,13 +362,13 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         // copies into and the file's pages stay reclaimable page cache
         const auto read = [](const Place & p, uint8_t * dst, size_t from, size_t n) {
             if (p.experts.empty()) {
-                p.f->read_data(*p.t, p.src + from, dst, n);
+                p.f->read_data(*p.t, p.src + from, dst, n, true);
                 return;
             }
             while (n > 0) {
                 const size_t o = from % p.pe;
                 const size_t m = std::min(n, p.pe - o);
-                p.f->read_data(*p.t, (size_t) p.experts[from / p.pe] * p.pe + o, dst, m);
+                p.f->read_data(*p.t, (size_t) p.experts[from / p.pe] * p.pe + o, dst, m, true);
                 dst += m;
                 from += m;
                 n -= m;
