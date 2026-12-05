@@ -81,27 +81,49 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
     if (!mtp_ || T <= 0 || T > max_tokens_ || pos0 + T > max_seq_) {
         return fail("mtp: not enabled, or tokens out of range");
     }
-    // embeddings into cur_, then [enorm(e); hnorm(h)] per token into ffn16_ (f16)
-    auto * cat = static_cast<__half *>(ffn16_);
+    const LayerWeights & L0 = mtp_L_;
     if (!embed(toks, T, in, static_cast<float *>(cur_))) {  // an image row: its embedding (#160)
         return false;
     }
-    for (int64_t t = 0; t < T; ++t) {
-        float * e = static_cast<float *>(cur_) + t * ne;
-        if (!omph::kernels::add_rms_norm_f16(e, nullptr, nullptr, mtp_enorm_, cat + t * 2 * ne,
-                                             1, ne, (float) h_.eps, nullptr) ||
-            !omph::kernels::add_rms_norm_f16(h_in + t * ne, nullptr, nullptr, mtp_hnorm_,
-                                             cat + t * 2 * ne + ne, 1, ne, (float) h_.eps,
-                                             nullptr)) {
-            return fail("mtp: input norms failed");
+    if (h_.qwen4()) {
+        // res_hc = eh_proj([enorm(e) over the hc streams; hnorm(h) once over hc*ne])
+        if (!omph::kernels::qwen4_eh_input(static_cast<const float *>(cur_), h_in, mtp_enorm_,
+                                           mtp_hnorm_, mtp_cat_, T, ne, h_.hc, (float) h_.eps,
+                                           nullptr) ||
+            !matmul(mtp_eh_, mtp_cat_, static_cast<float *>(x_), ne, 2 * ne, T * h_.hc) ||
+            !mtp_rows(pos0, T, kv_only)) {
+            return fail("mtp: input failed");
         }
-    }
-    if (!matmul(mtp_eh_, cat, static_cast<float *>(x_), ne, 2 * ne, T) ||
-        !omph::kernels::add_rms_norm_f16(static_cast<const float *>(x_), nullptr, nullptr,
-                                         mtp_L_.attn_norm, h16_, T, ne, (float) h_.eps,
-                                         nullptr) ||
-        !mtp_rows(pos0, T, kv_only)) {
-        return fail("mtp: attention failed");
+        // the block's attention is one of the model's hyper-connection layers;
+        // its windowed cache is read densely (the indexer is not run here: the
+        // drafts are verified by the trunk, so a weaker drafter only costs speed)
+        qsa_cur_ = nullptr;
+        if (!hc_mix(L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inject, T,
+                    static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
+            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
+                                            nullptr)) {
+            return fail("mtp: attention mix failed");
+        }
+    } else {
+        // [enorm(e); hnorm(h)] per token into ffn16_ (f16)
+        auto * cat = static_cast<__half *>(ffn16_);
+        for (int64_t t = 0; t < T; ++t) {
+            float * e = static_cast<float *>(cur_) + t * ne;
+            if (!omph::kernels::add_rms_norm_f16(e, nullptr, nullptr, mtp_enorm_, cat + t * 2 * ne,
+                                                 1, ne, (float) h_.eps, nullptr) ||
+                !omph::kernels::add_rms_norm_f16(h_in + t * ne, nullptr, nullptr, mtp_hnorm_,
+                                                 cat + t * 2 * ne + ne, 1, ne, (float) h_.eps,
+                                                 nullptr)) {
+                return fail("mtp: input norms failed");
+            }
+        }
+        if (!matmul(mtp_eh_, cat, static_cast<float *>(x_), ne, 2 * ne, T) ||
+            !omph::kernels::add_rms_norm_f16(static_cast<const float *>(x_), nullptr, nullptr,
+                                             mtp_L_.attn_norm, h16_, T, ne, (float) h_.eps,
+                                             nullptr) ||
+            !mtp_rows(pos0, T, kv_only)) {
+            return fail("mtp: attention failed");
+        }
     }
     // the window's row, RoPE at the position (image rows bring theirs)
     const int64_t row = mtp_row(pos0);
@@ -118,6 +140,22 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
     if (kv_only) {
         return true;
     }
+    if (h_.qwen4()) {
+        // the same HC combine/FFN/combine as a trunk layer
+        if (!hc_combine(T, static_cast<const float *>(blk_), static_cast<const float *>(hcinj_))) {
+            return false;
+        }
+        if (!hc_mix(L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inject, T,
+                    static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
+            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
+                                            nullptr) ||
+            !moe_ffn(L0, T)) {
+            return fail("mtp: ffn failed");
+        }
+        if (!hc_combine(T, static_cast<const float *>(cur_), static_cast<const float *>(hcinj_))) {
+            return false;
+        }
+    } else {
     // x = ffn(post_norm(x + attn)) + (x + attn), as a stack layer
     const LayerWeights & L = mtp_L_;
     if (!omph::kernels::add_rms_norm_f16(static_cast<const float *>(blk_),
@@ -145,16 +183,28 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
                                 T * ne, nullptr)) {
         return fail("mtp: ffn failed");
     }
+    }
     if (argmax == nullptr && logits == nullptr) {
         return true;
     }
-    // g = shared_head_norm(x) of the last row: the draft's logits, and the h of
-    // a chained draft
-    const float * xl = static_cast<const float *>(x_) + (T - 1) * ne;
-    if (!omph::kernels::rms_norm(xl, mtp_head_norm_, static_cast<float *>(mtp_g_), 1, ne,
-                                 (float) h_.eps, 1.0f, nullptr) ||
-        !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mtp_g_), h16_, ne, nullptr)) {
-        return fail("mtp: head failed");
+    // g = the head mix of the last row: the draft's logits, and the h of a
+    // chained draft (qwen4: the block's raw HC residual, as in graph_mtp)
+    if (h_.qwen4()) {
+        if (!hc_mix(mtp_head_gamma_, mtp_head_down_, mtp_head_up_, nullptr, T,
+                    static_cast<float *>(mixed_), nullptr) ||
+            hipMemcpy(mtp_g_, static_cast<const uint8_t *>(x_) + (size_t) (T - 1) * mtp_h_size() * 4,
+                      (size_t) mtp_h_size() * 4, hipMemcpyDeviceToDevice) != hipSuccess ||
+            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_) + (T - 1) * ne,
+                                            h16_, ne, nullptr)) {
+            return fail("mtp: head failed");
+        }
+    } else {
+        const float * xl = static_cast<const float *>(x_) + (T - 1) * ne;
+        if (!omph::kernels::rms_norm(xl, mtp_head_norm_, static_cast<float *>(mtp_g_), 1, ne,
+                                     (float) h_.eps, 1.0f, nullptr) ||
+            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mtp_g_), h16_, ne, nullptr)) {
+            return fail("mtp: head failed");
+        }
     }
     // A draft needs its argmax only, or -- sampled since #394 -- the rows the
     // proposal q is built from: over the first draft_vocab token ids, the
@@ -204,7 +254,7 @@ bool Runner::mtp_fill(const int64_t keep) {
         return fail("mtp fill: nothing to keep");
     }
     // h rows of the pairs: [h_{pos0-1}; h_{pos0} .. h_{pos0+keep-2}]
-    const size_t row = (size_t) ne * 4;
+    const size_t row = (size_t) mtp_h_size() * 4;
     auto * hin = static_cast<uint8_t *>(mtp_hin_);
     if (hipMemcpy(hin, mtp_pending_, row, hipMemcpyDeviceToDevice) != hipSuccess ||
         (keep > 1 && hipMemcpy(hin + row, mtp_hlast_, row * (size_t) (keep - 1),
@@ -216,7 +266,8 @@ bool Runner::mtp_fill(const int64_t keep) {
     // a prompt fills only its sinks and its last window (#171; with images:
     // every row, the forward's image rows and M-RoPE positions are for [0, keep))
     const auto fill = [&](const int64_t a, const int64_t b) {  // rows [a, b) of the forward
-        return a >= b || mtp_block(last_toks_.data() + a, static_cast<const float *>(mtp_hin_) + a * ne,
+        return a >= b || mtp_block(last_toks_.data() + a,
+                                   static_cast<const float *>(mtp_hin_) + a * mtp_h_size(),
                                    last_pos0_ + a, b - a, true, nullptr, nullptr, inputs_);
     };
     if (inputs_ != nullptr || mtp_fill_from_ <= last_pos0_) {

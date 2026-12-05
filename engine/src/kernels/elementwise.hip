@@ -605,6 +605,75 @@ bool hc_project(const float * w, const float * x, float * out, const int64_t tok
     return hipGetLastError() == hipSuccess;
 }
 
+__global__ void qwen4_eh_input_kernel(const float * __restrict__ embed, const float * __restrict__ h,
+                                      const float * __restrict__ enorm, const float * __restrict__ hnorm,
+                                      __half * __restrict__ cat, const long long ne, const long long hc,
+                                      const float eps) {
+    __shared__ float red[2][8];
+    const long long t = blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    float se = 0.0f;
+    float sh = 0.0f;
+    const long long hn = ne * hc;
+    for (long long i = tid; i < ne; i += blockDim.x) {
+        const float e = embed[t * ne + i];
+        se += e * e;
+        const float hv = h[t * hn + i];
+        sh += hv * hv;
+    }
+    for (long long i = ne + tid; i < hn; i += blockDim.x) {
+        const float hv = h[t * hn + i];
+        sh += hv * hv;
+    }
+    // block reduction of both sums
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        se += __shfl_xor(se, off);
+        sh += __shfl_xor(sh, off);
+    }
+    if (lane == 0) {
+        red[0][wave] = se;
+        red[1][wave] = sh;
+    }
+    __syncthreads();
+    float te = 0.0f;
+    float th = 0.0f;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) {
+        te += red[0][i];
+        th += red[1][i];
+    }
+    const float inv_e = rsqrtf(te / (float) ne + eps);
+    const float inv_h = rsqrtf(th / (float) hn + eps);
+    __half * row = cat + t * hc * 2 * ne;
+    for (long long i = tid; i < ne; i += blockDim.x) {
+        const float e = embed[t * ne + i] * inv_e * enorm[i];
+        for (long long s = 0; s < hc; ++s) {
+            row[(s * 2) * ne + i] = __float2half(e);
+        }
+    }
+    for (long long i = tid; i < hn; i += blockDim.x) {
+        const long long s = i / ne;
+        const long long d = i - s * ne;
+        const float hv = h[t * hn + i] * inv_h * hnorm[i];
+        row[(s * 2 + 1) * ne + d] = __float2half(hv);
+    }
+}
+
+bool qwen4_eh_input(const float * embed, const float * h, const float * enorm,
+                    const float * hnorm, void * cat_f16, const int64_t tokens, const int64_t ne,
+                    const int64_t hc, const float eps, hipStream_t stream) {
+    if (embed == nullptr || h == nullptr || enorm == nullptr || hnorm == nullptr ||
+        cat_f16 == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+        return false;
+    }
+    qwen4_eh_input_kernel<<<(unsigned) tokens, 256, 0, stream>>>(
+        embed, h, enorm, hnorm, reinterpret_cast<__half *>(cat_f16), (long long) ne, (long long) hc,
+        eps);
+    return hipGetLastError() == hipSuccess;
+}
+
 bool ple_broadcast_gate(const float * v, const float * gate, float * out, const int64_t tokens,
                         const int64_t ne, const int64_t hc, hipStream_t stream) {
     if (v == nullptr || gate == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {

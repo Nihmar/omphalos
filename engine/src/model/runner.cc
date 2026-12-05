@@ -35,11 +35,6 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     if (!file_.omph()) {
         throw std::runtime_error(path + " is not an .omph file: convert the GGUF with omph-convert (#178)");
     }
-    if (mtp_ && h_.qwen4()) {
-        // The qwen4exp MTP block is a hyper-connection block of its own (#573,
-        // milestone 4); until it runs, drafting cannot use it.
-        throw std::runtime_error("qwen4exp: MTP drafting is not implemented yet (#573)");
-    }
     if (!dflash.empty()) {  // the DFlash2 drafter (#245): its tensors join the weight image
         dft_file_ = std::make_unique<omph::gguf::File>(dflash);
         if (!dft_file_->omph()) {
@@ -552,10 +547,13 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
             }
         }
         alloc(&qsa_pool_, (size_t) qsa_layers_ * qsa_blocks_ * 128 * 4);
-        alloc(&qsa_raw_, (size_t) (T + 3) * 128 * 4);
+        // one raw-key history per QSA layer: the chunk's keys are written after
+        // its own history rows, which differ per layer (#573)
+        alloc(&qsa_raw_, (size_t) qsa_layers_ * (T + 3) * 128 * 4);
         alloc(&qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
         alloc(&qsa_scores_, (size_t) T * qsa_blocks_ * 4);
         alloc(&qsa_mask_, (size_t) T * qsa_stride_ * 8);
+        alloc(&qsa_bak_, (size_t) qsa_layers_ * (3 + kQsaSpecRows) * 128 * 4);
     }
     int64_t n_kv = 0;
     for (int64_t il = 0; il < h_.n_layer; ++il) {
@@ -718,11 +716,16 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&mtp_ks_, (size_t) mtp_cap_ * h_.n_head_kv * nblk * 2);
         alloc(&mtp_vq_, (size_t) mtp_cap_ * attn_kv / 2);
         alloc(&mtp_vs_, (size_t) mtp_cap_ * h_.n_head_kv * nblk * 2);
-        alloc(&mtp_hlast_, (size_t) T * ne * 4);
-        alloc(&mtp_hin_, (size_t) T * ne * 4);
-        alloc(&mtp_pending_, (size_t) ne * 4);
-        alloc(&mtp_g_, (size_t) ne * 4);
-        if (hipMemset(mtp_pending_, 0, (size_t) ne * 4) != hipSuccess) {
+        const int64_t hs = mtp_h_size();
+        alloc(&mtp_hlast_, (size_t) T * hs * 4);
+        alloc(&mtp_hin_, (size_t) T * hs * 4);
+        alloc(&mtp_pending_, (size_t) hs * 4);
+        alloc(&mtp_g_, (size_t) hs * 4);
+        if (h_.qwen4()) {
+            // hc * T rows of [e_norm; h_norm], f16
+            alloc(&mtp_cat_, (size_t) T * h_.hc * 2 * ne * 2);
+        }
+        if (hipMemset(mtp_pending_, 0, (size_t) hs * 4) != hipSuccess) {
             throw std::runtime_error("cannot clear the MTP h");
         }
     }
@@ -1109,7 +1112,7 @@ bool Runner::reset_sequence() {
     }
     conv_flip_.assign((size_t) h_.n_layer, 0);
     if (mtp_pending_ != nullptr &&
-        hipMemsetAsync(mtp_pending_, 0, (size_t) h_.n_embd * 4, nullptr) != hipSuccess) {
+        hipMemsetAsync(mtp_pending_, 0, (size_t) mtp_h_size() * 4, nullptr) != hipSuccess) {
         return fail("reset: cannot clear the MTP h");
     }
     last_toks_.clear();
@@ -1132,7 +1135,7 @@ size_t Runner::checkpoint_bytes() const {
                                                      [](int64_t k) { return k >= 0; });
         bytes += 2 * (size_t) n_kv * kv_ring_ * h_.n_head_kv * h_.head_dim * 2;
     }
-    if (mtp_pending_ != nullptr) bytes += (size_t) h_.n_embd * 4;
+    if (mtp_pending_ != nullptr) bytes += (size_t) mtp_h_size() * 4;
     return bytes;
 }
 
@@ -1171,7 +1174,7 @@ bool Runner::checkpoint_copy(void * host, const bool save) {
         ok = copy(kv_k16_, ring) && copy(kv_v16_, ring);
     }
     if (ok && mtp_pending_ != nullptr) {
-        ok = copy(mtp_pending_, (size_t) h_.n_embd * 4);
+        ok = copy(mtp_pending_, (size_t) mtp_h_size() * 4);
     }
     if (!ok || hipDeviceSynchronize() != hipSuccess) {
         return fail("checkpoint: copy failed");
@@ -1692,8 +1695,41 @@ void Runner::resolve_layers() {
     if (mtp_) {
         const std::string p = "blk." + std::to_string(h_.n_layer) + ".";
         LayerWeights & L = mtp_L_;
-        L.attn_norm = resolve_f32(p + "attn_norm.weight");
-        L.post_norm = resolve_f32(p + "post_attention_norm.weight");
+        if (h_.qwen4()) {
+            // the MTP block is a hyper-connection block too (#573)
+            L.hc_attn_norm = resolve_f32(p + "hc_attn_norm.weight");
+            L.hc_ffn_norm = resolve_f32(p + "hc_ffn_norm.weight");
+            L.hc_attn_down = resolve(p + "hc_attn_down.weight");
+            L.hc_attn_up = resolve(p + "hc_attn_up.weight");
+            L.hc_ffn_down = resolve(p + "hc_ffn_down.weight");
+            L.hc_ffn_up = resolve(p + "hc_ffn_up.weight");
+            const Mat ai = resolve(p + "hc_attn_inject.weight");
+            const Mat fi = resolve(p + "hc_ffn_inject.weight");
+            const auto inject_f32 = [&](const Mat & m) -> const float * {
+                if (m.t->type == 0) {
+                    return static_cast<const float *>(m.dev);
+                }
+                float * w = static_cast<float *>(mem_.device((size_t) numel(*m.t) * 4));
+                if (!omph::kernels::dequantize(m.t->type, m.dev, w, numel(*m.t), false, nullptr)) {
+                    throw std::runtime_error("cannot dequantize the MTP inject rows");
+                }
+                return w;
+            };
+            if (L.hc_attn_norm == nullptr || L.hc_ffn_norm == nullptr ||
+                L.hc_attn_down.t == nullptr || L.hc_attn_up.t == nullptr ||
+                L.hc_ffn_down.t == nullptr || L.hc_ffn_up.t == nullptr ||
+                ai.t == nullptr || fi.t == nullptr) {
+                throw std::runtime_error("MTP hyper-connection tensors missing in " + p);
+            }
+            L.hc_attn_inject = inject_f32(ai);
+            L.hc_ffn_inject = inject_f32(fi);
+            mtp_head_gamma_ = resolve_f32(p + "nextn.hc_head_norm.weight");
+            mtp_head_down_ = resolve(p + "nextn.hc_head_down.weight");
+            mtp_head_up_ = resolve(p + "nextn.hc_head_up.weight");
+        } else {
+            L.attn_norm = resolve_f32(p + "attn_norm.weight");
+            L.post_norm = resolve_f32(p + "post_attention_norm.weight");
+        }
         L.q_norm = resolve_f32(p + "attn_q_norm.weight");
         L.k_norm = resolve_f32(p + "attn_k_norm.weight");
         L.attn_q = resolve(p + "attn_q.weight");
@@ -1718,12 +1754,21 @@ void Runner::resolve_layers() {
         mtp_eh_ = resolve(p + "nextn.eh_proj.weight");
         mtp_enorm_ = resolve_f32(p + "nextn.enorm.weight");
         mtp_hnorm_ = resolve_f32(p + "nextn.hnorm.weight");
-        mtp_head_norm_ = resolve_f32(p + "nextn.shared_head_norm.weight");
-        if (L.attn_norm == nullptr || L.post_norm == nullptr || L.q_norm == nullptr ||
-            L.k_norm == nullptr || mtp_eh_.t == nullptr || mtp_enorm_ == nullptr ||
-            mtp_hnorm_ == nullptr || mtp_head_norm_ == nullptr || L.attn_q.t == nullptr ||
-            (h_.moe() ? L.ffn_gate_exps.t == nullptr : L.ffn_down.t == nullptr)) {
-            throw std::runtime_error("the model has no complete MTP block (" + p + "nextn.*)");
+        if (h_.qwen4()) {
+            if (mtp_head_gamma_ == nullptr || mtp_head_down_.t == nullptr ||
+                mtp_head_up_.t == nullptr || mtp_eh_.t == nullptr || mtp_enorm_ == nullptr ||
+                mtp_hnorm_ == nullptr || L.q_norm == nullptr || L.k_norm == nullptr ||
+                L.attn_q.t == nullptr || L.ffn_gate_exps.t == nullptr) {
+                throw std::runtime_error("the model has no complete MTP block (" + p + "nextn.*)");
+            }
+        } else {
+            mtp_head_norm_ = resolve_f32(p + "nextn.shared_head_norm.weight");
+            if (L.attn_norm == nullptr || L.post_norm == nullptr || L.q_norm == nullptr ||
+                L.k_norm == nullptr || mtp_eh_.t == nullptr || mtp_enorm_ == nullptr ||
+                mtp_hnorm_ == nullptr || mtp_head_norm_ == nullptr || L.attn_q.t == nullptr ||
+                (h_.moe() ? L.ffn_gate_exps.t == nullptr : L.ffn_down.t == nullptr)) {
+                throw std::runtime_error("the model has no complete MTP block (" + p + "nextn.*)");
+            }
         }
     }
     if (h_.qwen4() && hipDeviceSynchronize() != hipSuccess) {
@@ -2125,7 +2170,7 @@ bool Runner::commit(const int64_t accepted, const int64_t drafts_accepted) {
     if (T == 0 || accepted < 1 || accepted > T) {
         return fail("commit: no verification, or accepted out of range");
     }
-    if (h_.qwen4() && !ple_commit(accepted)) {
+    if (h_.qwen4() && (!ple_commit(accepted) || !qsa_commit(accepted))) {
         return false;
     }
     if ((int64_t) last_toks_.size() >= accepted) {

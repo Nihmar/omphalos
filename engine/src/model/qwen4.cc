@@ -255,6 +255,7 @@ void Runner::qsa_reset() {
     qsa_hist_ = 0;
     qsa_cur_ = nullptr;
     qsa_cur_stride_ = 0;
+    qsa_bak_valid_ = false;
 }
 
 // The QSA indexer of a full-attention layer (#573): raw keys for this call,
@@ -272,7 +273,8 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
     if (kpool <= 0 || h_.indexer_top_k % kpool != 0) {
         return fail("QSA: the compress ratio does not divide the top-k budget");
     }
-    auto * raw = static_cast<float *>(qsa_raw_);
+    auto * raw = static_cast<float *>(qsa_raw_) +
+                 qsa_slot_[(size_t) il] * (max_tokens_ + 3) * dim;
     if (!matmul(L.index_k, h16_, raw + qsa_hist_ * dim, dim, h_.n_embd, T)) {
         return fail("QSA: indexer key projection failed");
     }
@@ -317,6 +319,67 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
     }
     qsa_cur_ = static_cast<const uint64_t *>(qsa_mask_);
     qsa_cur_stride_ = qsa_stride_;
+    return true;
+}
+
+// Undo a verification's QSA state and re-pool the accepted prefix (#573). The
+// backup holds, per layer, the pre-verification history rows and the whole
+// verification's raw keys; blocks [b0, (pre_pos0+accepted)/kpool) are pooled
+// from them, the rest of the pooled cache is left stale (it is never read
+// before the blocks are completed and pooled again).
+bool Runner::qsa_commit(const int64_t accepted) {
+    if (!qsa_bak_valid_) {
+        return true;
+    }
+    qsa_bak_valid_ = false;
+    if (accepted >= qsa_bak_t_) {
+        return true;  // every verification token kept: the state is the forward's
+    }
+    const int64_t dim = omph::kernels::kQsaDim;
+    const int64_t pre_pos0 = qsa_bak_pre_pos0_;
+    const int64_t pre_hist = qsa_bak_pre_hist_;
+    const int64_t end = pre_pos0 + accepted;
+    int64_t kpool0 = 0;
+    for (int64_t il = 0; il < h_.n_layer; ++il) {
+        if (qsa_slot_.size() > (size_t) il && qsa_slot_[(size_t) il] >= 0) {
+            kpool0 = h_.compress_ratio[(size_t) il];
+            break;
+        }
+    }
+    if (kpool0 <= 0) {
+        return fail("QSA rollback: no indexer layer");
+    }
+    for (int64_t il = 0; il < h_.n_layer; ++il) {
+        if (qsa_slot_.size() <= (size_t) il || qsa_slot_[(size_t) il] < 0) {
+            continue;
+        }
+        const int64_t kpool = h_.compress_ratio[(size_t) il];
+        if (kpool != kpool0) {
+            return fail("QSA rollback: the layers disagree on the compress ratio");
+        }
+        float * raw = static_cast<float *>(qsa_raw_) +
+                      qsa_slot_[(size_t) il] * (max_tokens_ + 3) * dim;
+        const float * bak = static_cast<const float *>(qsa_bak_) +
+                            qsa_slot_[(size_t) il] * (3 + kQsaSpecRows) * dim;
+        float * pooled = static_cast<float *>(qsa_pool_) +
+                         qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
+        const int64_t b0 = pre_pos0 / kpool;
+        const int64_t b1 = end / kpool;
+        if (!omph::kernels::qsa_pool(bak, layers_[(size_t) il].index_k_norm, pooled, b0, b1,
+                                     pre_pos0 - pre_hist, kpool, (float) h_.eps, h_.n_rot,
+                                     (float) h_.freq_base, nullptr)) {
+            return fail("QSA rollback: pooling failed");
+        }
+        const int64_t tail_start = b1 * kpool;
+        const int64_t tail = end - tail_start;
+        if (tail > 0 &&
+            hipMemcpyAsync(raw, bak + (pre_hist + (tail_start - pre_pos0)) * dim,
+                           (size_t) tail * dim * 4, hipMemcpyDeviceToDevice, nullptr) != hipSuccess) {
+            return fail("QSA rollback: history copy failed");
+        }
+    }
+    qsa_raw_pos0_ = (end / kpool0) * kpool0;
+    qsa_hist_ = end - qsa_raw_pos0_;
     return true;
 }
 

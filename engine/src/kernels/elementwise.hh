@@ -113,4 +113,12 @@ bool ple_broadcast_gate(const float * v, const float * gate, float * out, int64_
 bool hc_project(const float * w, const float * x, float * out, int64_t tokens,
                 int64_t hc_dim, int64_t hc, hipStream_t stream);
 
+// The qwen4exp MTP block's eh_proj input (#573): per token, the token
+// embedding normed with `enorm` [ne] repeated over the hc streams, and the
+// trunk residual [hc*ne] normed once with `hnorm` [hc*ne] and split per
+// stream; both as f16 in cat, stream after stream, [e_norm; h_norm] each.
+bool qwen4_eh_input(const float * embed, const float * h, const float * enorm,
+                    const float * hnorm, void * cat_f16, int64_t tokens, int64_t ne, int64_t hc,
+                    float eps, hipStream_t stream);
+
 } // namespace omph::kernels

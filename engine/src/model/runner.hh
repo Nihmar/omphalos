@@ -354,6 +354,9 @@ private:
     // main attention then reads. Returns false on any kernel failure.
     bool qsa_select(const int64_t il, const LayerWeights & L, const int64_t T, const int64_t pos0);
     void qsa_reset();
+    // A verification's QSA state: back to the pre-verification one, then the
+    // accepted prefix re-pooled from its saved raw keys (#573).
+    bool qsa_commit(const int64_t accepted);
 
     // The mixture-of-experts FFN (#493): the routed experts and the shared one,
     // accumulated into cur_ for all T tokens. The routed gate runs once per
@@ -574,6 +577,14 @@ private:
     int64_t qsa_hist_ = 0;           // its rows before this call's keys
     const uint64_t * qsa_cur_ = nullptr;  // the mask attention reads, this layer
     int64_t qsa_cur_stride_ = 0;
+    // verification rollback: per layer the pre-verification history rows and
+    // the verification's raw keys, then the accepted prefix is re-pooled
+    static constexpr int64_t kQsaSpecRows = 32;
+    void * qsa_bak_ = nullptr;       // qsa_layers_ x (3 + kQsaSpecRows) x 128 f32
+    bool qsa_bak_valid_ = false;
+    int64_t qsa_bak_pre_pos0_ = 0;
+    int64_t qsa_bak_pre_hist_ = 0;
+    int64_t qsa_bak_t_ = 0;
     void * ple_pad_ = nullptr;       // (hist + T) x hc*ne: the conv input + history
     void * ple_state_ = nullptr;     // hist x hc*ne: the conv history (persistent)
     int64_t ple_pad_rows_ = 0;       // the rows ple_pad_ holds
@@ -607,7 +618,12 @@ private:
     Mat mtp_eh_;                // nextn.eh_proj: [enorm(embed); hnorm(h)] -> n_embd
     const float * mtp_enorm_ = nullptr;
     const float * mtp_hnorm_ = nullptr;
-    const float * mtp_head_norm_ = nullptr;
+    const float * mtp_head_norm_ = nullptr;  // qwen35's shared_head_norm
+    // qwen4exp's MTP head is a hyper-connection mix of its own (#573)
+    const float * mtp_head_gamma_ = nullptr;
+    Mat mtp_head_down_, mtp_head_up_;
+    void * mtp_cat_ = nullptr;  // the eh_proj input: hc * T rows of 2*n_embd f16
+    int64_t mtp_h_size() const { return h_.qwen4() ? h_.n_embd * h_.hc : h_.n_embd; }
     void * mtp_kq_ = nullptr;   // its own Q8/Q4 cache, no FP16 ring
     // The MTP cache as a window (#171): mtp_cap_ rows. The first kMtpSink rows
     // keep positions [0, kMtpSink) for good (the attention sinks: without them

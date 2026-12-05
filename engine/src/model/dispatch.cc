@@ -108,6 +108,23 @@ bool Runner::matmul(const Mat & m, const void * x16, float * y, const int64_t n_
             }
         }
     }
+    // A verification row must be the plain decode step's bit for bit. BF16
+    // weights have no NT kernel (#573): their T-token path stages them to f16
+    // and runs a GEMM, a different accumulation order from the one-token dot.
+    // On a verification, run the one-token dot per row (T <= 16).
+    if (verifying_ && T > 1 && T <= 16 && m.t->type == 30 &&
+        (int64_t) m.t->ne[1] == n_out && (int64_t) m.t->ne[0] == k && !env_.no_bf16_gemv) {
+        timer_gemv_.start(gemv_stream_);
+        bool ok = true;
+        for (int64_t t = 0; t < T && ok; ++t) {
+            ok = omph::kernels::gemv_bf16(m.dev, static_cast<const uint8_t *>(x16) + t * k * 2,
+                                          y + t * n_out, n_out, k, gemv_stream_);
+        }
+        timer_gemv_.stop(t_gemv_, gemv_stream_);
+        if (ok) {
+            return true;
+        }
+    }
     if (use_gemv_ && T == 1) {
         if (g != nullptr && g->rows == n_out && g->k == k) {
             if (env_.skip_gemv) {

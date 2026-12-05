@@ -725,6 +725,16 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
         if (!moe_cache_log(T)) {
             return false;
         }
+        // MTP (#573): the trunk's final hyper-connection residual is the h the
+        // block pairs with the next tokens.
+        if (mtp_ && hipMemcpy(mtp_hlast_, x_, (size_t) T * h_.hc * ne * 4,
+                              hipMemcpyDeviceToDevice) != hipSuccess) {
+            return fail("mtp h failed");
+        }
+        if (mtp_ || dflash_on()) {
+            last_toks_ = toks;
+            last_pos0_ = start_pos;
+        }
         if (want_logits) {
             if (!lm_head(T, logits, greedy)) {
                 return false;
@@ -737,6 +747,10 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
             if (hipDeviceSynchronize() != hipSuccess) {
                 return fail("forward failed");
             }
+        }
+        // A verification's tokens are filled at commit(), only those kept.
+        if (mtp_ && !verifying_ && !mtp_fill(T)) {
+            return false;
         }
         report_phases();
         watch_step_end();
