@@ -575,6 +575,11 @@ private:
     void * qsa_mask_ = nullptr;      // T x qsa_stride_ u64
     int64_t qsa_raw_pos0_ = 0;       // position of qsa_raw_'s first row
     int64_t qsa_hist_ = 0;           // its rows before this call's keys
+    // the state at the start of the forward: every layer's qsa_select reads
+    // the same positions; the sequence's end is committed once after the loop
+    int64_t qsa_fwd_pos0_ = 0;
+    int64_t qsa_fwd_hist_ = 0;
+    int64_t qsa_kpool_ = 0;
     const uint64_t * qsa_cur_ = nullptr;  // the mask attention reads, this layer
     int64_t qsa_cur_stride_ = 0;
     // verification rollback: per layer the pre-verification history rows and

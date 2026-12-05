@@ -670,6 +670,10 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
                                          static_cast<float *>(x_), T, ne, h_.hc, nullptr)) {
             return fail("hyper-connection init failed");
         }
+        if (qsa_enabled_) {
+            qsa_fwd_pos0_ = qsa_raw_pos0_;
+            qsa_fwd_hist_ = qsa_hist_;
+        }
         for (int64_t il = 0; il < h_.n_layer; ++il) {
             const LayerWeights & L = layers_[(size_t) il];
             if (h_.is_ple(il) && !ple_layer(L, T, start_pos, toks)) {
@@ -721,6 +725,12 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
                 (void) hipMemcpy(host.data(), x_, host.size() * 4, hipMemcpyDeviceToHost);
                 write_f32(trace_dir + "/l_out-" + std::to_string(il) + ".f32", host);
             }
+        }
+        if (qsa_enabled_) {
+            // the sequence's new end, once for every indexer layer
+            const int64_t qsa_end = start_pos + T;
+            qsa_raw_pos0_ = qsa_end / qsa_kpool_ * qsa_kpool_;
+            qsa_hist_ = qsa_end - qsa_raw_pos0_;
         }
         if (!moe_cache_log(T)) {
             return false;

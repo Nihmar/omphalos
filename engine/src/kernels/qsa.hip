@@ -244,8 +244,8 @@ bool qsa_pool(const float * raw, const float * w, float * pooled, const int64_t 
         return true;
     }
     qsa_pool_kernel<<<(unsigned) (b1 - b0), kQsaDim, 0, stream>>>(
-        raw, w, pooled + b0 * kQsaDim, (long long) b0, (long long) raw_pos0, (long long) kpool, eps,
-        (int) n_rot, freq_base);
+        raw, w, pooled, (long long) b0, (long long) raw_pos0, (long long) kpool, eps, (int) n_rot,
+        freq_base);
     return hipGetLastError() == hipSuccess;
 }
 

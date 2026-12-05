@@ -253,6 +253,8 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
 void Runner::qsa_reset() {
     qsa_raw_pos0_ = 0;
     qsa_hist_ = 0;
+    qsa_fwd_pos0_ = 0;
+    qsa_fwd_hist_ = 0;
     qsa_cur_ = nullptr;
     qsa_cur_stride_ = 0;
     qsa_bak_valid_ = false;
@@ -275,30 +277,29 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
     }
     auto * raw = static_cast<float *>(qsa_raw_) +
                  qsa_slot_[(size_t) il] * (max_tokens_ + 3) * dim;
-    if (!matmul(L.index_k, h16_, raw + qsa_hist_ * dim, dim, h_.n_embd, T)) {
+    if (!matmul(L.index_k, h16_, raw + qsa_fwd_hist_ * dim, dim, h_.n_embd, T)) {
         return fail("QSA: indexer key projection failed");
     }
     // blocks completed by this call (the boundary block's earlier members are
     // the history rows at the front of `raw`)
     const int64_t end = pos0 + T;
-    const int64_t b0 = qsa_raw_pos0_ / kpool;
+    const int64_t b0 = qsa_fwd_pos0_ / kpool;
     const int64_t b1 = end / kpool;
     float * pooled = static_cast<float *>(qsa_pool_) +
                      qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
-    if (!omph::kernels::qsa_pool(raw, L.index_k_norm, pooled, b0, b1, qsa_raw_pos0_, kpool,
+    if (!omph::kernels::qsa_pool(raw, L.index_k_norm, pooled, b0, b1, qsa_fwd_pos0_, kpool,
                                  (float) h_.eps, h_.n_rot, (float) h_.freq_base, nullptr)) {
         return fail("QSA: pooling failed");
     }
-    // keep the incomplete block's raw keys for the next call
+    // keep the incomplete block's raw keys for the next call (each layer its
+    // own; the global end state is committed after the layer loop)
     const int64_t tail_start = (end / kpool) * kpool;
     const int64_t tail = end - tail_start;
     if (tail > 0 &&
-        hipMemcpyAsync(raw, raw + (tail_start - qsa_raw_pos0_) * dim, (size_t) tail * dim * 4,
+        hipMemcpyAsync(raw, raw + (tail_start - qsa_fwd_pos0_) * dim, (size_t) tail * dim * 4,
                        hipMemcpyDeviceToDevice, nullptr) != hipSuccess) {
         return fail("QSA: history copy failed");
     }
-    qsa_raw_pos0_ = tail_start;
-    qsa_hist_ = tail;
     // the queries, normed and rotated like the pooled keys
     if (!matmul(L.index_q, h16_, static_cast<float *>(qsa_q_), heads * dim, h_.n_embd, T)) {
         return fail("QSA: indexer query projection failed");

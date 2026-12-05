@@ -545,6 +545,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
             if (h_.compress_ratio.size() > (size_t) il && h_.compress_ratio[(size_t) il] > 0 &&
                 layers_[(size_t) il].index_q.t != nullptr) {
                 qsa_slot_[(size_t) il] = qsa_layers_++;
+                if (qsa_kpool_ == 0) qsa_kpool_ = h_.compress_ratio[(size_t) il];
             }
         }
         alloc(&qsa_pool_, (size_t) qsa_layers_ * qsa_blocks_ * 128 * 4);
