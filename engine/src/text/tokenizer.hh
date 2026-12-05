@@ -61,6 +61,9 @@ private:
     int32_t eos_ = -1;
     int32_t bos_ = -1;
     bool add_bos_ = false;
+    // qwen4: a pre-tokenized word that is itself a token bypasses the merges
+    // (llama.cpp's ignore_merges, a property of the pre type, #573).
+    bool ignore_merges_ = false;
 };
 
 } // namespace omph::text
