@@ -1157,6 +1157,16 @@ size_t Runner::checkpoint_bytes() const {
         bytes += 2 * (size_t) n_kv * kv_ring_ * h_.n_head_kv * h_.head_dim * 2;
     }
     if (mtp_pending_ != nullptr) bytes += (size_t) mtp_h_size() * 4;
+    if (qsa_enabled_) {
+        // the incomplete block's raw keys, per indexer layer (#573), and the
+        // sequence positions they belong to
+        bytes += (size_t) qsa_layers_ * 3 * 128 * 4 + 2 * sizeof(int64_t);
+    }
+    if (ple_allocated_) {
+        // the per-layer embedding's conv history and its n-gram predecessors
+        bytes += (size_t) ple_hist_ * h_.hc * h_.n_embd * 4;
+        bytes += (size_t) (h_.ple_ngram - 1) * sizeof(int32_t) + sizeof(int64_t);
+    }
     return bytes;
 }
 
@@ -1197,6 +1207,54 @@ bool Runner::checkpoint_copy(void * host, const bool save) {
     if (ok && mtp_pending_ != nullptr) {
         ok = copy(mtp_pending_, (size_t) mtp_h_size() * 4);
     }
+    if (ok && qsa_enabled_) {
+        // each indexer layer's incomplete block (three rows; hist says how many
+        // are live), then the positions, once for all layers
+        for (int64_t il = 0; il < h_.n_layer && ok; ++il) {
+            if (qsa_slot_.size() <= (size_t) il || qsa_slot_[(size_t) il] < 0) {
+                continue;
+            }
+            auto * raw = static_cast<uint8_t *>(qsa_raw_) +
+                         qsa_slot_[(size_t) il] * (max_tokens_ + 3) * 128 * 4;
+            ok = copy(raw, (size_t) 3 * 128 * 4);
+        }
+        if (ok) {
+            if (save) {
+                std::memcpy(at, &qsa_raw_pos0_, sizeof(int64_t));
+                std::memcpy(at + sizeof(int64_t), &qsa_hist_, sizeof(int64_t));
+            } else {
+                std::memcpy(&qsa_raw_pos0_, at, sizeof(int64_t));
+                std::memcpy(&qsa_hist_, at + sizeof(int64_t), sizeof(int64_t));
+                qsa_fwd_pos0_ = qsa_raw_pos0_;
+                qsa_fwd_hist_ = qsa_hist_;
+                qsa_cur_ = nullptr;
+                qsa_cur_stride_ = 0;
+                qsa_bak_valid_ = false;
+            }
+            at += 2 * sizeof(int64_t);
+        }
+    }
+    if (ok && ple_allocated_) {
+        ok = copy(ple_state_, (size_t) ple_hist_ * h_.hc * h_.n_embd * 4);
+        const int64_t nprev = h_.ple_ngram - 1;
+        std::vector<int32_t> prev((size_t) nprev, 0);
+        if (ok && save) {
+            for (int64_t i = 0; i < nprev && i < (int64_t) ple_prev_.size(); ++i) {
+                prev[(size_t) i] = ple_prev_[(size_t) i];
+            }
+            std::memcpy(at, prev.data(), (size_t) nprev * sizeof(int32_t));
+            at += (size_t) nprev * sizeof(int32_t);
+            std::memcpy(at, &ple_prev_pos_, sizeof(int64_t));
+            at += sizeof(int64_t);
+        } else if (ok) {
+            std::memcpy(prev.data(), at, (size_t) nprev * sizeof(int32_t));
+            at += (size_t) nprev * sizeof(int32_t);
+            std::memcpy(&ple_prev_pos_, at, sizeof(int64_t));
+            at += sizeof(int64_t);
+            ple_prev_.assign(prev.begin(), prev.end());
+            ple_pending_ = false;
+        }
+    }
     if (!ok || hipDeviceSynchronize() != hipSuccess) {
         return fail("checkpoint: copy failed");
     }
@@ -1227,6 +1285,12 @@ size_t Runner::kv_prefix_bytes(const int64_t n) const {
     }
     if (mtp_kq_ != nullptr) bytes += kMtpHeader + (size_t) mtp_saved_rows(n) * (attn_kv + scales + attn_kv / 2 + scales);
     if (dfl_tags_ != nullptr) bytes += 2 * dfl_ring_bytes_ + (size_t) dfl_swa_ * 4;
+    if (qsa_enabled_) {
+        // the pooled key of every complete block of the prefix (#573); the
+        // incomplete block's raw keys live in the checkpoint at the point
+        const int64_t kpool = qsa_kpool_ > 0 ? qsa_kpool_ : 1;
+        bytes += (size_t) qsa_layers_ * (n / kpool) * 128 * 4;
+    }
     return bytes;
 }
 
@@ -1328,6 +1392,36 @@ bool Runner::kv_prefix_copy(void * host, const int64_t n, const int64_t m, const
         };
         ok = whole(dfl_ring_k_, dfl_ring_bytes_) && whole(dfl_ring_v_, dfl_ring_bytes_) &&
              whole(dfl_tags_, (size_t) dfl_swa_ * 4);
+    }
+    if (ok && qsa_enabled_) {
+        // the pooled blocks of the prefix, per indexer layer; a restore to m
+        // copies the first m/kpool blocks and leaves the rest stale (the
+        // checkpoint at m brings the incomplete block's raw keys)
+        const int64_t kpool = qsa_kpool_ > 0 ? qsa_kpool_ : 1;
+        const int64_t nblocks = n / kpool;
+        const int64_t mblocks = save ? nblocks : std::min(m / kpool, nblocks);
+        const size_t row = 128 * 4;
+        for (int64_t il = 0; il < h_.n_layer && ok; ++il) {
+            if (qsa_slot_.size() <= (size_t) il || qsa_slot_[(size_t) il] < 0) {
+                continue;
+            }
+            void * pool = static_cast<uint8_t *>(qsa_pool_) +
+                          qsa_slot_[(size_t) il] * qsa_blocks_ * 128 * 4;
+            const hipError_t e =
+                save ? hipMemcpyAsync(at, pool, (size_t) mblocks * row, hipMemcpyDeviceToHost, nullptr)
+                     : hipMemcpyAsync(pool, at, (size_t) mblocks * row, hipMemcpyHostToDevice, nullptr);
+            ok = e == hipSuccess;
+            at += (size_t) nblocks * row;
+        }
+        if (ok && !save) {
+            qsa_raw_pos0_ = (m / kpool) * kpool;
+            qsa_hist_ = m - qsa_raw_pos0_;
+            qsa_fwd_pos0_ = qsa_raw_pos0_;
+            qsa_fwd_hist_ = qsa_hist_;
+            qsa_cur_ = nullptr;
+            qsa_cur_stride_ = 0;
+            qsa_bak_valid_ = false;
+        }
     }
     if (!ok || hipDeviceSynchronize() != hipSuccess) {
         return fail("saved conversation: copy failed");

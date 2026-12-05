@@ -351,6 +351,27 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
     if (!matmul(L.index_k, h16_, raw + qsa_fwd_hist_ * dim, dim, h_.n_embd, T)) {
         return fail("QSA: indexer key projection failed");
     }
+    if (verifying_) {
+        // the pre-verification history rows and the verification's raw keys:
+        // an accepted prefix can be re-pooled from them (qsa_commit)
+        if (!qsa_bak_valid_) {
+            qsa_bak_valid_ = true;
+            qsa_bak_pre_pos0_ = qsa_fwd_pos0_;
+            qsa_bak_pre_hist_ = qsa_fwd_hist_;
+            qsa_bak_t_ = T;
+        }
+        if (qsa_fwd_hist_ + T > 3 + kQsaSpecRows) {
+            return fail("QSA: verification longer than the rollback buffer");
+        }
+        float * bak = static_cast<float *>(qsa_bak_) +
+                      qsa_slot_[(size_t) il] * (3 + kQsaSpecRows) * dim;
+        if (hipMemcpyAsync(bak, raw, (size_t) qsa_fwd_hist_ * dim * 4, hipMemcpyDeviceToDevice,
+                           nullptr) != hipSuccess ||
+            hipMemcpyAsync(bak + qsa_fwd_hist_ * dim, raw + qsa_fwd_hist_ * dim,
+                           (size_t) T * dim * 4, hipMemcpyDeviceToDevice, nullptr) != hipSuccess) {
+            return fail("QSA: verification backup failed");
+        }
+    }
     // blocks completed by this call (the boundary block's earlier members are
     // the history rows at the front of `raw`)
     const int64_t end = pos0 + T;
@@ -358,6 +379,9 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
     const int64_t b1 = end / kpool;
     float * pooled = static_cast<float *>(qsa_pool_) +
                      qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
+    if (b1 < b0 || b0 < 0 || qsa_fwd_pos0_ < 0) {
+        return fail("QSA: the indexer state is ahead of the forward");
+    }
     if (!omph::kernels::qsa_pool(raw, L.index_k_norm, pooled, b0, b1, qsa_fwd_pos0_, kpool,
                                  (float) h_.eps, h_.n_rot, (float) h_.freq_base, nullptr)) {
         return fail("QSA: pooling failed");
@@ -437,15 +461,18 @@ bool Runner::qsa_commit(const int64_t accepted) {
                          qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
         const int64_t b0 = pre_pos0 / kpool;
         const int64_t b1 = end / kpool;
+        // the backup's row 0 is the first pre-verification history row, at
+        // position pre_pos0 (the incomplete block's start): pre_pos0, not
+        // pre_pos0 - pre_hist, is the backup's first position
         if (!omph::kernels::qsa_pool(bak, layers_[(size_t) il].index_k_norm, pooled, b0, b1,
-                                     pre_pos0 - pre_hist, kpool, (float) h_.eps, h_.n_rot,
+                                     pre_pos0, kpool, (float) h_.eps, h_.n_rot,
                                      (float) h_.freq_base, nullptr)) {
             return fail("QSA rollback: pooling failed");
         }
         const int64_t tail_start = b1 * kpool;
         const int64_t tail = end - tail_start;
         if (tail > 0 &&
-            hipMemcpyAsync(raw, bak + (pre_hist + (tail_start - pre_pos0)) * dim,
+            hipMemcpyAsync(raw, bak + (tail_start - pre_pos0) * dim,
                            (size_t) tail * dim * 4, hipMemcpyDeviceToDevice, nullptr) != hipSuccess) {
             return fail("QSA rollback: history copy failed");
         }
