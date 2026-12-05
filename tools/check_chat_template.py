@@ -166,6 +166,11 @@ def template(model: str) -> str:
 
 
 def jinja_render(tpl: str, req: dict) -> str:
+    # Qwen4 marks the assistant body with {% generation %} blocks (HF's
+    # return_assistant_tokens_mask hook). Their only effect is on the mask, not
+    # the text, and jinja2 has no such tag: drop the tags (#573).
+    tpl = tpl.replace("{%- generation -%}", "").replace("{%- endgeneration -%}", "")
+
     def raise_exception(msg):
         raise jinja2.exceptions.TemplateError(msg)
 

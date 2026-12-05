@@ -389,16 +389,22 @@ std::string render_chat(const Json & request, const ChatTemplate tpl) {
 
 std::vector<Segment> render_chat_segments(const Json & request, const ChatTemplate tpl) {
     if (tpl == ChatTemplate::Sharp) return render_chat_segments_sharp(request);
+    if (tpl == ChatTemplate::Qwen4) return render_chat_segments_qwen4(request);
     Renderer r{request, tpl == ChatTemplate::Qwen35};
     return r.run();
 }
 
 ChatTemplate resolve_chat_template(const ChatTemplate tpl, const std::string & file_template) {
-    const bool qwen35 = !file_template.empty() && file_template.find("reasoning_effort") == std::string::npos;
-    if (tpl == ChatTemplate::Sharp && qwen35) {
+    // Qwen4's template is the Qwen3.8 format plus the `off` effort and its own
+    // fixed system turn (#573); Qwen3.5 has no reasoning_effort at all.
+    const bool qwen4 = file_template.find("Supported efforts are xhigh, high, low and off") != std::string::npos;
+    const bool qwen35 = !qwen4 && !file_template.empty() &&
+                        file_template.find("reasoning_effort") == std::string::npos;
+    if (tpl == ChatTemplate::Sharp && (qwen35 || qwen4)) {
         throw std::runtime_error("the Qwen Sharp chat template is written for Qwen3.8's chat format; this model's "
-                                 "template is the Qwen3.5 one (use --chat-template original)");
+                                 "template is the Qwen3.5 / Qwen4 one (use --chat-template original)");
     }
+    if (tpl == ChatTemplate::Original && qwen4) return ChatTemplate::Qwen4;
     return tpl == ChatTemplate::Original && qwen35 ? ChatTemplate::Qwen35 : tpl;
 }
 

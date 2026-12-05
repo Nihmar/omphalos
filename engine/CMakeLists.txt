@@ -31,6 +31,7 @@ add_library(omphalos SHARED
     src/text/json.cc
     src/text/chat.cc
     src/text/chat_sharp.cc
+    src/text/chat_qwen4.cc
     src/runtime/context.cc
     src/runtime/engine_api.cc
     src/runtime/matmul.cc
