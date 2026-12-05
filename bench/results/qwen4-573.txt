@@ -1,6 +1,7 @@
 # Qwen4-35B-A3B (qwen4exp): first end-to-end numbers (#573)
 
-engine: feat/573-qwen4exp `fecfccb` (QSA 85227cd, MTP 9bcd589, page-cache fix fecfccb).
+engine: feat/573-qwen4exp `11b60a9` (QSA 85227cd + the per-forward state fix 11b60a9, MTP
+9bcd589, page-cache fix fecfccb).
 RX 9060 XT 16 GB, desktop active, ROCm 7.16 (the `LD_PRELOAD` 32-byte malloc workaround,
 the runtime's first-launch vmovdqa fault).  llama.cpp reference: `8ebee8b`.
 
@@ -20,22 +21,27 @@ without it the same cells are ~15 % slower at 12k (host expert reads 28 % -> 0.0
 
 | prompt | wall | t/s |
 |---|---:|---:|
-| 512 | 392.4 / 393.4 / 395.6 ms | 1300 / 1298 / 1292 |
-| 12,429 | 10.44 / 10.47 s | 1190 / 1187 |
+| 512 | 393.7 / 394.2 / 396.4 ms | 1301 / 1298 / 1292 |
+| 12,429 | 11.20 s | 1110 |
 
 Cold PLE cache (the first prefill after a boot, the 11.5 GiB table not yet read): 12,429 tokens
 12.2 s = 1017 t/s.  The 512-token prompt is part of the 12k one, so its table rows are warm.
+The 12k run pools every indexer layer's blocks now (the pre-fix number, 10.4 s, skipped ten
+of the eleven layers).
 
 ## Decode (ms per generated token, plain / MTP K=3)
 
 | context | plain | MTP | MTP steps, drafts kept |
 |---|---:|---:|---|
-| 5 tokens | 18.0 | **10.75** (93 t/s) | 34 steps, 65 / 102 |
-| 512 | 18.2 | **12.43** (80 t/s) | 11 steps, 22 / 33 |
-| 12,429 | 24.0 | **18.61** (54 t/s) | 3 steps, 6 / 9 |
+| 5 tokens | 18.0 | **12.16** (82 t/s) | 34 steps, 65 / 102 |
+| 512 | 18.2 | **13.11** (76 t/s) | 11 steps, 22 / 33 |
+| 12,429 | 23.2-24.1 | 25.15 (40 t/s) | 4 steps, 5 / 12 |
 
 MTP output is token-for-token identical to plain greedy in every cell (also 100 tokens at the
 short prompt and 8 at 12k, the latter with partial acceptance exercising the QSA rollback).
+At 12k the drafter's dense windowed attention is weaker than the trunk's QSA (the reference
+runs the indexer on the MTP layer too) and MTP is a slight loss; at short and 512 contexts it
+is 1.4-1.5x.
 
 ## Memory
 
@@ -49,9 +55,9 @@ short prompt and 8 at 12k, the latter with partial acceptance exercising the QSA
 ## Correctness references
 
 - UD-Q4_K_M: 5-token prompt KL 0.0116 / top-1 100 %; 52 tokens KL 0.0082 / 98.1 % (one 0.001
-  margin tie); 12,429 tokens (QSA active) KL 0.0151 / top-1 100 % (last row, llama.cpp
-  `dump_tensors` on the same tokens).
-- UD-Q3_K_XL: 52 tokens KL 0.0060 / top-1 100 %.
+  margin tie); 12,429 tokens (QSA active) KL **0.001135** / top-1 100 % (last row, llama.cpp
+  `dump_tensors` on the same tokens).  The earlier 0.0151 was the QSA state bug (11b60a9).
+- UD-Q3_K_XL: 52 tokens KL 0.0060 / top-1 100 %; short decode 19.3 ms plain, 15.23 MTP.
 - Tokenizer: 85 x 2 cases, 207,875 tokens, 0 differences.  Qwen4 chat template: 27 requests,
   0 byte mismatches, 18 token-id comparisons.
 
