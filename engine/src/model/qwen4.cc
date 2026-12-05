@@ -10,6 +10,7 @@
 
 #include "kernels/dequant.hh"
 #include "kernels/elementwise.hh"
+#include "kernels/qsa.hh"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -246,6 +247,76 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
         }
         ple_prev_pos_ = pos0 + T;
     }
+    return true;
+}
+
+void Runner::qsa_reset() {
+    qsa_raw_pos0_ = 0;
+    qsa_hist_ = 0;
+    qsa_cur_ = nullptr;
+    qsa_cur_stride_ = 0;
+}
+
+// The QSA indexer of a full-attention layer (#573): raw keys for this call,
+// the newly completed blocks pooled, the query scores and the top-k mask. The
+// mask is read by attn_impl's kernels through qsa_cur_.
+bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t T, const int64_t pos0) {
+    const int64_t dim = omph::kernels::kQsaDim;
+    const int64_t heads = h_.indexer_n_head;
+    if (!qsa_enabled_ || L.index_k.t == nullptr || L.index_q.t == nullptr ||
+        L.index_k_norm == nullptr || L.index_q_norm == nullptr || T <= 0 ||
+        qsa_slot_.size() <= (size_t) il || qsa_slot_[(size_t) il] < 0) {
+        return fail("QSA: the indexer is not available");
+    }
+    const int64_t kpool = h_.compress_ratio[(size_t) il];
+    if (kpool <= 0 || h_.indexer_top_k % kpool != 0) {
+        return fail("QSA: the compress ratio does not divide the top-k budget");
+    }
+    auto * raw = static_cast<float *>(qsa_raw_);
+    if (!matmul(L.index_k, h16_, raw + qsa_hist_ * dim, dim, h_.n_embd, T)) {
+        return fail("QSA: indexer key projection failed");
+    }
+    // blocks completed by this call (the boundary block's earlier members are
+    // the history rows at the front of `raw`)
+    const int64_t end = pos0 + T;
+    const int64_t b0 = qsa_raw_pos0_ / kpool;
+    const int64_t b1 = end / kpool;
+    float * pooled = static_cast<float *>(qsa_pool_) +
+                     qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
+    if (!omph::kernels::qsa_pool(raw, L.index_k_norm, pooled, b0, b1, qsa_raw_pos0_, kpool,
+                                 (float) h_.eps, h_.n_rot, (float) h_.freq_base, nullptr)) {
+        return fail("QSA: pooling failed");
+    }
+    // keep the incomplete block's raw keys for the next call
+    const int64_t tail_start = (end / kpool) * kpool;
+    const int64_t tail = end - tail_start;
+    if (tail > 0 &&
+        hipMemcpyAsync(raw, raw + (tail_start - qsa_raw_pos0_) * dim, (size_t) tail * dim * 4,
+                       hipMemcpyDeviceToDevice, nullptr) != hipSuccess) {
+        return fail("QSA: history copy failed");
+    }
+    qsa_raw_pos0_ = tail_start;
+    qsa_hist_ = tail;
+    // the queries, normed and rotated like the pooled keys
+    if (!matmul(L.index_q, h16_, static_cast<float *>(qsa_q_), heads * dim, h_.n_embd, T)) {
+        return fail("QSA: indexer query projection failed");
+    }
+    if (!omph::kernels::qsa_norm_rope(static_cast<float *>(qsa_q_), L.index_q_norm, T * heads, heads,
+                                      (float) h_.eps, h_.n_rot, (float) h_.freq_base, pos0, nullptr)) {
+        return fail("QSA: query norm failed");
+    }
+    if (!omph::kernels::qsa_scores(static_cast<const float *>(qsa_q_), pooled,
+                                   static_cast<float *>(qsa_scores_), T, qsa_blocks_, pos0, kpool,
+                                   heads, 1.0f / std::sqrt((float) dim), nullptr)) {
+        return fail("QSA: scores failed");
+    }
+    if (!omph::kernels::qsa_topk_mask(static_cast<const float *>(qsa_scores_),
+                                      static_cast<uint64_t *>(qsa_mask_), T, qsa_blocks_, qsa_stride_,
+                                      h_.indexer_top_k / kpool, pos0, kpool, nullptr)) {
+        return fail("QSA: top-k mask failed");
+    }
+    qsa_cur_ = static_cast<const uint64_t *>(qsa_mask_);
+    qsa_cur_stride_ = qsa_stride_;
     return true;
 }
 

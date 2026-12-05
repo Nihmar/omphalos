@@ -171,6 +171,21 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     }
                     ctx_bytes += (int64_t) omph::kernels::attention_gqa_work_bytes(
                         T, h_.n_head, h_.n_head_kv, h_.head_dim, kvcap, omph::kernels::attention_key_chunk(kvcap));
+                if (h_.qwen4()) {
+                    // QSA (#573): the pooled keys of every full-attention
+                    // layer, the per-call raw keys / queries / scores and the
+                    // selection masks.
+                    int64_t n_qsa = 0;
+                    for (int64_t il = 0; il < h_.n_layer; ++il) {
+                        if (h_.compress_ratio.size() > (size_t) il && h_.compress_ratio[(size_t) il] > 0) {
+                            ++n_qsa;
+                        }
+                    }
+                    const int64_t blocks = (kvcap + 3) / 4 + 1;
+                    const int64_t words = (blocks + 63) / 64;
+                    ctx_bytes += n_qsa * blocks * 128 * 4 + (T + 3) * 128 * 4 +
+                                 T * h_.indexer_n_head * 128 * 4 + T * blocks * 4 + T * words * 8;
+                }
                 }
                 // The chunk-sized allocations past a 512 chunk, which the margin
                 // was measured with (#525: --chunk 2048 at 160k filled the card
@@ -522,6 +537,26 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     head16_bytes_ = (size_t) std::min<int64_t>(h_.n_vocab, 32768) * ne * 2;
     const int64_t kvcap = kv_capacity > 0 ? kv_capacity : T;
     max_seq_ = kvcap;
+    if (h_.qwen4()) {
+        // QSA (#573): one pooled key per block of every full-attention layer,
+        // the incomplete block's raw keys, and this call's queries, scores and
+        // selection masks. The pooled keys are the cache; the rest is scratch.
+        qsa_enabled_ = true;
+        qsa_blocks_ = (max_seq_ + 3) / 4 + 1;
+        qsa_stride_ = (qsa_blocks_ + 63) / 64;
+        qsa_slot_.assign((size_t) h_.n_layer, -1);
+        for (int64_t il = 0; il < h_.n_layer; ++il) {
+            if (h_.compress_ratio.size() > (size_t) il && h_.compress_ratio[(size_t) il] > 0 &&
+                layers_[(size_t) il].index_q.t != nullptr) {
+                qsa_slot_[(size_t) il] = qsa_layers_++;
+            }
+        }
+        alloc(&qsa_pool_, (size_t) qsa_layers_ * qsa_blocks_ * 128 * 4);
+        alloc(&qsa_raw_, (size_t) (T + 3) * 128 * 4);
+        alloc(&qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
+        alloc(&qsa_scores_, (size_t) T * qsa_blocks_ * 4);
+        alloc(&qsa_mask_, (size_t) T * qsa_stride_ * 8);
+    }
     int64_t n_kv = 0;
     for (int64_t il = 0; il < h_.n_layer; ++il) {
         kv_index_.push_back(layers_[(size_t) il].recurrent ? -1 : n_kv++);
@@ -1052,6 +1087,7 @@ Runner::HostStage * Runner::host_stage(const int64_t il) {
 bool Runner::reset_sequence() {
     if (h_.qwen4()) {
         ple_reset();
+        qsa_reset();
     }
     if (dfl_tags_ != nullptr && hipMemsetAsync(dfl_tags_, 0xFF, (size_t) dfl_swa_ * 4, nullptr) != hipSuccess) {
         return fail("reset: drafter ring failed");

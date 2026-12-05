@@ -52,6 +52,7 @@ add_library(omphalos SHARED
     src/kernels/elementwise.hip
     src/kernels/attn.hip
     src/kernels/gdn.hip
+    src/kernels/qsa.hip
     src/kernels/gemv.hip
     src/kernels/moe.hip
     src/kernels/gemm.hip

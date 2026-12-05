@@ -348,6 +348,13 @@ private:
     void ple_reset();
     bool ple_commit(const int64_t accepted);
 
+    // --- QSA (#573) ---
+    // The layer's indexer: raw keys for this call, the newly completed blocks
+    // pooled (mean, norm, RoPE), the query scores and the top-k block mask the
+    // main attention then reads. Returns false on any kernel failure.
+    bool qsa_select(const int64_t il, const LayerWeights & L, const int64_t T, const int64_t pos0);
+    void qsa_reset();
+
     // The mixture-of-experts FFN (#493): the routed experts and the shared one,
     // accumulated into cur_ for all T tokens. The routed gate runs once per
     // call, the experts one at a time (their weights are contiguous slices of
@@ -550,6 +557,23 @@ private:
     std::vector<int32_t> ple_rows_;  // the table rows of this forward
     void * hcx16_ = nullptr;         // T x hc*ne f16: the mix's input
     void * ple_norm_ = nullptr;      // T x hc*ne: the conv input
+    // QSA (qwen4exp's full-attention layers): a pooled key per block of
+    // compress_ratio positions, the raw keys of the incomplete block, and the
+    // per-query selection mask (#573).
+    bool qsa_enabled_ = false;
+    int64_t qsa_layers_ = 0;
+    int64_t qsa_blocks_ = 0;         // pooled blocks the context can hold
+    int64_t qsa_stride_ = 0;         // 64-bit words of a mask row
+    std::vector<int64_t> qsa_slot_;  // layer -> its pooled region, -1: none
+    void * qsa_pool_ = nullptr;      // qsa_layers_ x qsa_blocks_ x 128 f32
+    void * qsa_raw_ = nullptr;       // (3 + T) x 128 f32: history + this call
+    void * qsa_q_ = nullptr;         // T x 4 x 128 f32: indexer queries
+    void * qsa_scores_ = nullptr;    // T x qsa_blocks_ f32
+    void * qsa_mask_ = nullptr;      // T x qsa_stride_ u64
+    int64_t qsa_raw_pos0_ = 0;       // position of qsa_raw_'s first row
+    int64_t qsa_hist_ = 0;           // its rows before this call's keys
+    const uint64_t * qsa_cur_ = nullptr;  // the mask attention reads, this layer
+    int64_t qsa_cur_stride_ = 0;
     void * ple_pad_ = nullptr;       // (hist + T) x hc*ne: the conv input + history
     void * ple_state_ = nullptr;     // hist x hc*ne: the conv history (persistent)
     int64_t ple_pad_rows_ = 0;       // the rows ple_pad_ holds

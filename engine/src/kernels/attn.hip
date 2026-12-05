@@ -247,7 +247,18 @@ struct KvArgs {
     long long ring;    // the ring's slots
     bool k_q4;
     long long kbase;  // cache position of the quantized buffers' row 0 (#409)
+    const unsigned long long * qsa;  // QSA block bitmap per query (#573)
+    long long qsa_stride;
 };
+
+// Is key `pos` selected for the call's query `t`? (dense when qsa is null)
+__device__ inline bool qsa_sel(const KvArgs & kv, const long long t, const long long pos) {
+    if (kv.qsa == nullptr) {
+        return true;
+    }
+    const long long b = pos >> 2;  // a QSA block is `compress_ratio` = 4 positions
+    return (kv.qsa[t * kv.qsa_stride + (b >> 6)] >> (b & 63)) & 1ull;
+}
 
 // Dimensions [16c, 16c + 16) of the K row of position p for KV head kvh, as one
 // 16-byte load for Q8 (dequantized; from position wstart on: the exact copy in
@@ -515,7 +526,10 @@ __global__ __launch_bounds__(kGqaHd) void attention_gqa_kernel(
                 }
                 part = row_sum16(part);  // the 16 chunks of the key, through DPP
                 if (c == 0) {
-                    sc[r][jj] = (jj < bs && s0 + jj <= qpos0 + r / G) ? part : -INFINITY;
+                    sc[r][jj] = (jj < bs && s0 + jj <= qpos0 + r / G &&
+                                 qsa_sel(kv, t0 + r / G, s0 + jj))
+                                    ? part
+                                    : -INFINITY;
                 }
             }
         }
@@ -823,16 +837,19 @@ __global__ __launch_bounds__(32 * (G * RT + kFaProd)) void attention_wmma_kernel
         }
         // causal mask (none on a tile every query of the row tile sees in full)
         // and the online softmax of the lane's token
-        const bool open = nt == kFaTokens && s0 + kFaKeys - 1 <= qpos0;
+        const bool open = kv.qsa == nullptr && nt == kFaTokens && s0 + kFaKeys - 1 <= qpos0;
         const int rel = (int) (qpos0 - s0) + tr - hk;  // key jt * 16 + hk + v visible iff jt * 16 + v <= rel
         const bool row_in = tr < nt;
+        const long long qrow = t0 + tr;  // this lane's query in the call (#573)
         float mx = -INFINITY;
         if constexpr ((ABL & 8) == 0) {
 #pragma unroll
         for (int jt = 0; jt < kFaSt; ++jt) {
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
-                const float x = open || (row_in && jt * 16 + v <= rel) ? st[jt][v] : -INFINITY;
+                const bool vis = open || (row_in && jt * 16 + v <= rel);
+                const long long key = s0 + jt * 16 + hk + v;
+                const float x = vis && qsa_sel(kv, qrow, key) ? st[jt][v] : -INFINITY;
                 st[jt][v] = x;
                 mx = fmaxf(mx, x);
             }
@@ -1147,7 +1164,8 @@ __global__ __launch_bounds__(kDcThreads) void attention_dec_kernel(
                         sv += part[1][rt][row][key];
                         sv += part[2][rt][row][key];
                         sv += part[3][rt][row][key];
-                        const float x = s0 + key <= qpos0 + t ? sv : -INFINITY;
+                        const float x = s0 + key <= qpos0 + t && qsa_sel(kv, t, s0 + key) ? sv
+                                                                                                   : -INFINITY;
                         const float mx = row_max16(x);
                         const float m_new = fmaxf(m_run[rt][vv], mx);
                         const bool none = m_new == -INFINITY;
@@ -1508,7 +1526,9 @@ bool attention_gqa_range_impl(const float * q, const KvCache & kv, const float *
                       kv.window > 0 ? kv.window : 1,
                       kv.ring > 0 ? kv.ring : 1,
                       kv.k_q4,
-                      kv.kbase};
+                      kv.kbase,
+                      reinterpret_cast<const unsigned long long *>(kv.qsa),
+                      kv.qsa_stride};
     // every query its own window when the ring holds them all (#161)
     const bool per_query = tokens <= kKvRingExtra + 1 && kv.ring >= kv.window + kKvRingExtra;
     auto * w = static_cast<float *>(work);

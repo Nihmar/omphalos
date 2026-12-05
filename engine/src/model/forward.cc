@@ -687,8 +687,14 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
                 return fail("hyper-connection attn mix failed");
             }
             if (L.recurrent) {
+                qsa_cur_ = nullptr;
                 if (!gdn_layer(il, L, T)) return false;
             } else if (!env_.skip_attn) {
+                if (qsa_enabled_ && L.index_q.t != nullptr) {
+                    if (!qsa_select(il, L, T, start_pos)) return false;
+                } else {
+                    qsa_cur_ = nullptr;
+                }
                 if (!attn_layer(il, L, T, start_pos)) return false;
             }
             timer_block_.stop(t_block_);
