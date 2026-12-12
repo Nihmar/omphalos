@@ -1,0 +1,63 @@
+# Qwen4-35B-A3B (UD-Q4_K_M): the launch defaults it was measured with (#576)
+
+engine: main at 67c41a1 (the #573/#574 merge).  RX 9060 XT 16 GB, desktop active, ROCm 7.16.
+Model: /var/tmp/qwen4/Q4.omph (32.77 GiB, source e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76,
+the calibrated expert set Q4.omph.experts present).  Greedy; `--gemv`; the engine's default KV mix
+(K Q8, V Q4 on every layer with K4 on layers 7/11/15 out of its 10 attention layers - the default
+`OMPH_KV_K4_LAYERS` string was measured on the 27B's 16 layers and is not tuned for this model);
+the 512-token FP16 window on.  Prompts: the first 512 ids of `golden10k/tokens.txt` (a wiki text),
+`golden10k/tokens.txt` (12,429 ids) and the first 32,768 ids of a 271k-token corpus (wiki + this
+repository's docs and sources).  `omph-run`, one warm run per cell after a warm-up, median of the
+run's own per-step timings; the page cache matters on a 31 GiB machine with a 32.8 GiB file (see
+the note at the end).
+
+## Drafts per step (#573 measured K = 3 with a freshly written .omph; with the expert cache
+## actually squeezed by the 16 GB card, one draft is the best of the three)
+
+| context | plain | MTP 1 draft | MTP 3 drafts |
+|---|---:|---:|---:|
+| 512 | 18.37 ms (54.4 t/s) | **13.51 ms (74.0 t/s)**, 15/16 | 16.88 ms (59.2 t/s), 22/33 |
+| 12,429 | 23.11 ms (43.3 t/s) | **19.56 ms (51.1 t/s)**, 11/20 | 21.57 ms (46.4 t/s), 16/48 |
+
+The engine's own per-model choice (`generator.cc`: one draft per step for a MoE model, #496) is
+therefore the right one here too, and no switch is needed.  The 12,429-token rows are slower than
+the K = 3 row in qwen4-573.txt (24.82 ms) that was measured with the .omph's pages still in RAM.
+
+## Prefill chunk, 32,768-token prompt (a warm up, then one run per cell)
+
+| chunk | prefill | decode, MTP 1 | experts per layer |
+|---|---:|---:|---:|
+| 512 | 960 t/s (34.1 s) | 18.09 ms | 158 / 256 |
+| 1024 | 1139 t/s (28.8 s) | 17.94 ms | 154 / 256 |
+| 2048 | **1250 t/s (26.2 s)** | **17.26 ms** | 146 / 256 |
+
+The bigger chunk costs activation VRAM (the expert cache gives up 12 experts per layer) and still
+wins on both: +30 % prefill, -4.6 % decode.  2048 is the default this repository proposes for the
+model.  At 200k of context the same trade is in qwen4-context-576.txt.
+
+## The context capacity (see qwen4-context-576.txt for the prompt + decode rows)
+
+| --ctx | what ran | VRAM after load | VRAM peak | prefill | decode |
+|---|---|---:|---:|---:|---:|
+| 202,752 | a 200,000-token prompt + 128 tokens, chunk 512 | 16,062 MiB | 16,126 MiB | 321 t/s | 40.7 ms |
+| 202,752 | the same, chunk 2048 | 16,133 MiB | 16,189 MiB | 380 t/s | 42.3 ms |
+| 262,144 | a 250,000-token prompt + 64 tokens, chunk 2048 | 16,178 MiB | 16,218 MiB | 326 t/s | 63.4 ms |
+
+262,144 loads and answers a 250k prompt (86 MiB of VRAM to spare, nothing to GTT), but the KV
+reserve comes out of the expert cache: 13 fewer experts per layer on the card cost 14 % of the
+prefill and 40 % of the decode against the 202,752 rows.  202,752 tokens is the capacity the
+server is started with - a 200,000-token prompt and its answer fit with 178 MiB to spare.
+
+## Note: the page cache, not the compute
+
+The .omph is 32.8 GiB on a 31 GiB machine, and the engine drops each weight page as it reads it
+(#573): after a long run every page is gone, so the next process' first prefill reads its experts
+from disk (a 512-token prefill: 3.7-5.1 s = 100-140 t/s, against 0.39 s = 1301 t/s with the pages
+warm).  That is why a cell above is a *warm* run and why a fresh process' first prompt is the one
+that pays.  The PLE table keeps its pages (POSIX_FADV_RANDOM, no 128 KiB readahead per 72-byte
+row).
+
+## llama.cpp, same model, same card (from qwen4-573.txt, reference 8ebee8b)
+
+`llama-bench -ngl 99 -ncmoe 16 -t 6 -p 512 -n 128 -r 3 -fa on`: pp512 174.3 +- 84.8 t/s,
+tg128 30.1 +- 2.6 t/s.  16 layers' experts on the CPU, the minimum that fits 16 GB.

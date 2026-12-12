@@ -1,11 +1,13 @@
 # omphalos
 
 A from-scratch inference engine for one GPU: `Qwen3.8-27B` (GSQ-RCO IQ3_S
-GGUF), and a second model, the mixture-of-experts `Ornith-1.5-35B-A3B`
-(qwen35moe, Q4_K_M / Q2_K_L GGUF; see [The second model](#the-second-model)),
-on an AMD Radeon RX 9060 XT 16 GB (RDNA4, `gfx1200`, ROCm/HIP). The
-priorities, in order: VRAM, decode speed, prefill speed. The weights stay
-bit-exact with the GGUF (lossless re-layouts only).
+GGUF), and two mixture-of-experts models, `Ornith-1.5-35B-A3B` (qwen35moe,
+Q4_K_M / Q2_K_L GGUF; see [The second model](#the-second-model)) and
+`Qwen4-35B-A3B` (qwen4exp, UD-Q4_K_M / UD-Q3_K_XL GGUF; see
+[The third model](#the-third-model)), on an AMD Radeon RX 9060 XT 16 GB
+(RDNA4, `gfx1200`, ROCm/HIP). The priorities, in order: VRAM, decode speed,
+prefill speed. The weights stay bit-exact with the GGUF (lossless re-layouts
+only).
 
 - [PLAN.md](PLAN.md): the design and its rationale, the milestones, and the
   measured status;
@@ -24,7 +26,7 @@ bit-exact with the GGUF (lossless re-layouts only).
 |---|---|
 | Decode | fused dequant + dot GEMVs on load-time repacked weights; every decode drafts 3 tokens per step with the model's own MTP head, 7 with the DFlash2 drafter (`--dflash`, #245) or up to 15 from an n-gram lookup when the context repeats (#199), and verifies them in one pass: greedy output bit-identical to plain greedy, sampled output with plain sampling's distribution (speculative sampling, #197) |
 | Prefill | fused dequant + WMMA GEMM, WMMA flash attention, token-parallel delta net |
-| KV cache | V in Q4; K in Q4 on the 8 least sensitive of the 16 attention layers and Q8 on the rest (#175); the last 512 tokens exact in an FP16 ring |
+| KV cache | V in Q4; K in Q4 on the 8 least sensitive of the 16 attention layers and Q8 on the rest (#175); the last 512 tokens exact in an FP16 ring. Qwen4's sparse indexer pools a key per 4 positions and masks attention to the best 512 blocks of each query (#573; the kernels read the whole cache and mask, the sparse read is the next step) |
 | Text | the GGUF's byte-level BPE tokenizer and its chat template (thinking, reasoning effort, tool calls), reimplemented in C++ and checked against llama.cpp and jinja2 |
 | Sampling | greedy, or temperature / top-k / top-p / min-p with a seed; both decode speculatively, the sampled one with plain sampling's distribution (speculative sampling, #197) |
 | Cache reuse | a prompt that extends the cached sequence prefills only its new tokens; checkpoints in host RAM let a retried answer or an edited history resume from an earlier point; a prompt that leaves the cached sequence saves its whole conversation in host RAM (`--kv-ram`, default 8 GiB) and returns to it with an upload |
@@ -243,6 +245,133 @@ Against llama.cpp's own CPU reference (`-ngl 0`), Q4_K_M:
 | every position of a 1022-token prompt | KL 0.021-0.023, top-1 93-94 %, NLL 2.167 against 2.178 (moe-router-hi-lo-547.txt) |
 | the router's 40,880 picks against an exact f32 router | 0 differ (#547; the f16 input: 59) |
 | the per-layer check (`tools/check_gpu_run.py --dump`) | passes, Q4_K_M and Q2_K_L |
+
+## The third model
+
+`Qwen4-35B-A3B` (qwen4exp; #573) runs through the same binaries, and it is the
+deepest change the engine has taken: 40 blocks of which 30 are delta-net (GDN)
+layers and 10 full attention, 256 experts with 8 per token plus a shared one,
+**4-stream hyper-connections** around every block and the final norm/head
+instead of a plain residual, a **per-layer embedding table** (PLE) that hashes
+3-grams into 10.7 GiB of embeddings the file keeps on disk, and a **sparse
+indexer** (QSA) that pools a key per 4 positions and masks each query's
+attention to its best 512 blocks. The MTP block is block 40 of the same stack.
+
+Both quants are two-shard GGUFs; the engine reads them by shard.
+
+| | UD-Q4_K_M | UD-Q3_K_XL |
+|---|---:|---:|
+| the GGUF (2 shards) | 22.04 GiB | 18.03 GiB |
+| the `.omph` | 32.77 GiB | 28.76 GiB |
+| weights in VRAM | 14.48 GiB | 14.66 GiB |
+| experts pinned in host RAM | 9.02 GiB | 4.52 GiB |
+| experts resident per layer (of 256) | 166 | 211 |
+| VRAM after load, a 12,429-token context | 15,608 MiB | 15,380 MiB |
+
+The `.omph` is bigger than this machine's RAM, so it is read the way the second
+model's is: the PLE table never goes to VRAM and is gathered row by row with
+`pread` (its pages kept, no 128 KiB readahead per 72-byte row), and every other
+weight page is dropped as it is read (#573).
+
+```sh
+# the two shards: convert from the first, the second is found next to it
+engine/build/omph-convert models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+Q=models/Qwen4-35B-A3B-UD-Q4_K_M.omph
+# once, optional: the experts' measured use, as for the second model (#512)
+engine/build/omph-run $Q prompt-ids.txt /tmp/x.f32 --last-logits --gemv --generate 400 \
+    --gen-out /tmp/g.txt --moe-counts $Q.experts
+# the server: the 200k context measured below, the 2048-token chunk it prefills
+# fastest with, one MTP draft per step (its own per-model default, #496), and
+# small host caches - the experts already pin ~10 GiB of this machine's RAM
+engine/build/omph-server $Q --ctx 202752 --chunk 2048 --cache-ram 1024 --kv-ram 4096
+```
+
+`tools/omph_tui.py` proposes exactly those options when the model is picked
+(#576), so the form, the command preview and the pre-flight follow the file
+that is chosen.
+
+### Measured
+
+Greedy, the default KV mix, desktop active. `bench/results/qwen4-launch-576.txt`
+and `bench/results/qwen4-context-576.txt` have the conditions and every row;
+every decode and prefill cell is one warm `omph-run`, the context table
+`tools/check_max_context.py` (the page cache is the caveat at the end).
+
+What a step costs:
+
+| | ms/token | rate |
+|---|---:|---:|
+| decode, 512-token context | 13.5 | 74 t/s (plain: 18.4) |
+| decode, 12,429-token context | 19.6 | 51 t/s (plain: 23.1) |
+| decode, 32,768-token context | 17.3-18.1 | 55-58 t/s |
+| decode, 200,000-token context | 42.3 | 23.7 t/s |
+| decode, 250,000-token context | 63.4 | 15.8 t/s |
+| a 512-token prefill | 0.39 s | 1301 t/s, warm file pages |
+
+Prefill of a fresh prompt, by chunk:
+
+| prompt tokens | `--chunk 512` | `--chunk 2048` |
+|---|---:|---:|
+| 512 | 1301 t/s | |
+| 12,429 | 1110 t/s | |
+| 32,768 | 960 t/s | 1250 t/s |
+| 200,000 | 321 t/s | 380 t/s |
+| 250,000 | | 326 t/s |
+
+The bigger chunk costs activation VRAM - 12 experts per layer leave the card for
+host RAM at 32k - and still wins on this model: +30 % prefill and -4.6 % decode
+at 32k, +18 % prefill at 200k (the 32k pair is the clean comparison: both runs
+warm). At 200k the expert cache is already the binding constraint, so the chunk
+buys less.
+
+### The context it allows
+
+The card, the desktop included, greedy, one MTP draft per step
+(`tools/check_max_context.py`):
+
+| `--ctx` | prompt + generated | VRAM after load | VRAM peak | GTT peak | prefill | decode |
+|---|---:|---:|---:|---:|---:|---:|
+| 202,752 | 200,000 + 128 | 16,062 MiB | 16,126 MiB | 125 MiB | 321 t/s (622 s) | 24.6 t/s |
+| 202,752, `--chunk 2048` | 200,000 + 128 | 16,133 MiB | 16,189 MiB | 636 MiB | 380 t/s (526 s) | 23.7 t/s |
+| 262,144, `--chunk 2048` | 250,000 + 64 | 16,178 MiB | 16,218 MiB | 610 MiB | 326 t/s (766 s) | 15.8 t/s |
+
+**202,752 tokens is the capacity the server is started with**: a 200,000-token
+prompt plus its answer fits with 178 MiB of VRAM to spare, and nothing is pushed
+to GTT (which peaked at 125 MiB against 91 idle). The 25 % more the card does
+hold - 262,144, where a 250,000-token prompt was answered with 86 MiB of VRAM
+left - costs 14 % of the prefill and 40 % of the decode: the KV reserve comes
+out of the expert cache, and 13 fewer experts per layer read from host RAM is
+the whole difference. A cold start reads the file back before it serves one
+token, which is 71 s here.
+
+### Against llama.cpp
+
+Same card, same file, the reference `8ebee8b` (`llama-bench -ngl 99 -ncmoe 16 -t 6
+-p 512 -n 128 -r 3 -fa on`, 16 layers' experts on the CPU - the minimum that
+fits 16 GB): **pp512 174.3 +- 84.8 t/s, tg128 30.1 +- 2.6 t/s**. The engine's
+experts are pinned host memory the GPU reads over PCIe, so its prefill keeps
+using the card (1,110 t/s at 12k against 174 at 512 here) and its decode is
+74 t/s at a short context, 24.6 at 200k.
+
+### Correctness
+
+| check | result |
+|---|---|
+| last-token logits against llama.cpp `8ebee8b`, UD-Q4_K_M | 5 tokens KL 0.0116 / top-1 100 %; 52 tokens KL 0.0082 / 98.1 %; 12,429 tokens with QSA active KL **0.001135** / 100 % |
+| the same, UD-Q3_K_XL | 52 tokens KL 0.0060 / 100 % |
+| the tokenizer against `llama-tokenize` | 85 cases x 2 modes, 207,875 tokens, 0 differences |
+| the Qwen4 chat template against the GGUF's jinja2 | 27 requests, 0 byte mismatches; 18 token-id comparisons |
+| saved conversations and checkpoints (QSA pooled keys, PLE conv history) | restored, identical answers (#573) |
+
+Two notes on those numbers. The MTP drafter is one draft per step on this model
+(the engine's per-model default, #496): K = 3 measured 16.9 ms against 13.5 at a
+512-token context and 21.6 against 19.6 at 12k, the opposite of the K = 3 rows
+in #573 - a verification of 4 rows reads up to 32 experts, and once the card
+cannot keep every expert resident those reads dominate. And a **fresh process'
+first prompt** pays the file: the `.omph` is 32.8 GiB on a 31 GiB machine and the
+weight pages are dropped as they are read, so a 512-token prefill that takes
+0.39 s with the pages cached takes 3.7-5.1 s after a long run has pushed them
+out. The cells above are warm ones.
 
 ## Build
 

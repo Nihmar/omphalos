@@ -23,9 +23,10 @@ from . import schema
 CONFIG_DIR = Path.home() / ".config" / "omphalos"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
 
-# The two models the engine runs (#527), each with its files in the repo's
-# models/ (the .omph omph-convert writes; the DFlash2 drafter and the vision
-# encoder are Qwen3.8's - Ornith has neither) and the family a file name says.
+# The three models the engine runs (#527, #576), each with its files in the
+# repo's models/ (the .omph omph-convert writes; the DFlash2 drafter and the
+# vision encoder are Qwen3.8's - the two MoE models have neither) and the
+# family a file name says.
 #
 # `OMPH_MODELS_DIR` moves the directory (#534): the AppImage's sources live in a
 # read-only mount, so the picker (#532) and the family defaults have to be told
@@ -39,13 +40,61 @@ MODELS: dict[str, dict[str, Path | None]] = {
                 "dflash": REPO_MODELS / "Qwen3.8-27B-DFlash2-Q4_K_M.omph",
                 "mmproj": REPO_MODELS / "mmproj-Qwen3.8-27B-BF16.gguf"},
     "ornith": {"model": REPO_MODELS / "Ornith-1.5-35B-A3B-Q4_K_M.omph", "dflash": None, "mmproj": None},
+    "qwen4": {"model": REPO_MODELS / "Qwen4-35B-A3B-UD-Q4_K_M.omph", "dflash": None, "mmproj": None},
 }
 FILE_KEYS = ("model", "dflash", "mmproj")
+# The form's launch options a model choice owns (#576): a family's measured
+# defaults replace them, so a switch does not carry the previous model's mix
+# (Ornith's K4/V4 everywhere, or the 27B's 128k context) into the next one.
+LAUNCH_KEYS = ("ctx", "chunk", "cache_ram", "kv_ram", "kv_k4", "kv_k4_layers")
+
+# What a family costs and what this repository measured best for it (#576), so
+# a picked model proposes the settings it was measured with instead of the
+# dense model's. KiB per token is the KV (plus, for qwen4, the indexer's pooled
+# keys); `moe` marks the models that fill the card by design and pin the experts
+# that do not fit in host RAM (#495, #512); `sharp` the family that may run the
+# vendored Qwen Sharp template (#392, #497); `resident_gib` the weights that
+# have to be in RAM or VRAM (qwen4 keeps its 10.7 GiB per-layer embedding table
+# in the file and reads it by pread, #573).
+FAMILIES: dict[str, dict] = {
+    "qwen3.8": {"kib_per_token": 26.0, "moe": False, "sharp": True, "resident_gib": None,
+                # the README's "everything on": DFlash2 drafts, n-gram drafts, the
+                # measured K4 layer mix (bench/results/k4-per-layer-175.txt)
+                "defaults": {"ctx": 131072, "chunk": 512, "kv_k4": False,
+                             "kv_k4_layers": "2,4,5,6,7,9,11,15", "cache_ram": 2048, "kv_ram": 8192}},
+    "ornith": {"kib_per_token": 8.5, "moe": True, "sharp": False, "resident_gib": None,
+               # #516/#525: K4/V4 everywhere, a 1024-token chunk for a long prompt
+               "defaults": {"ctx": 131072, "chunk": 1024, "kv_k4": True,
+                            "kv_k4_layers": "2,4,5,6,7,9,11,15", "cache_ram": 2048, "kv_ram": 8192}},
+    "qwen4": {"kib_per_token": 8.8, "moe": True, "sharp": False, "resident_gib": 22.1,
+              # #576: a 200k prompt at a 202,752-token capacity (16,062 MiB of VRAM after
+              # load, 16,126 peak), the 2048-token chunk the prefill was fastest with, and
+              # host caches it can afford: the experts pin ~10 GiB of this machine's RAM.
+              # The KV stays on the engine's default mix: K4 on 3 of its 10 attention
+              # layers, the 27B's measured set, not a set measured for this model.
+              "defaults": {"ctx": 202752, "chunk": 2048, "kv_k4": False,
+                           "kv_k4_layers": "2,4,5,6,7,9,11,15", "cache_ram": 1024, "kv_ram": 4096}},
+}
 
 
 def family(model: object) -> str:
     """The family of a model file, by its name (the dense model by default)."""
-    return "ornith" if "ornith" in Path(str(model or "")).name.lower() else "qwen3.8"
+    name = Path(str(model or "")).name.lower()
+    if "ornith" in name:
+        return "ornith"
+    if "qwen4" in name:
+        return "qwen4"
+    return "qwen3.8"
+
+
+def family_defaults(name: str) -> dict:
+    """The launch options this repository measured best for a family (#576)."""
+    return dict(FAMILIES.get(name, FAMILIES["qwen3.8"])["defaults"])
+
+
+def moe(model: object) -> bool:
+    """A model that fills the card by design (its experts spill to host RAM)."""
+    return bool(FAMILIES[family(model)]["moe"])
 
 
 def default_files(name: str) -> dict[str, str]:
@@ -68,15 +117,37 @@ def with_files(values: dict) -> dict:
 
 def switch_model(values: dict, name: str, model: str | None = None) -> dict:
     """The same form on another model (a family's own file, or `model`): that
-    family's drafter and encoder, every other choice kept, except what the
-    target cannot run (Qwen Sharp is Qwen3.8's template, refused for the
-    Qwen3.5 one, #497)."""
-    out = {**values, **default_files(name)}
+    family's drafter, encoder and launch options (#576: ctx, chunk, KV mix, the
+    host-RAM budgets), the sampling choices kept, except what the target cannot
+    run (Qwen Sharp is Qwen3.8's template, refused for the Qwen3.5 and Qwen4
+    ones, #497)."""
+    # whatever the previous model's family chose for these goes back to the
+    # schema's default first, so a switch cannot inherit Ornith's K4/V4
+    defaults = schema.defaults()
+    launch = {k: defaults[k] for k in LAUNCH_KEYS}
+    out = {**values, **launch, **default_files(name), **family_defaults(name)}
     if model:
         out["model"] = model
-    if name == "ornith" and out.get("chat_template") == "sharp":
+    if not FAMILIES[name]["sharp"] and out.get("chat_template") == "sharp":
         out["chat_template"] = "original"
     return out
+
+
+def families_with_models() -> list[str]:
+    """The families whose model file is in models/, in the order F6 walks
+    them (#576: three models now, so the toggle became a cycle)."""
+    return [name for name in MODELS if MODELS[name]["model"] is not None and MODELS[name]["model"].is_file()]
+
+
+def next_family(current: object) -> str | None:
+    """The family F6 switches to: the next one that has a model file, or None
+    when there is no other."""
+    have = families_with_models()
+    if len(have) < 2:
+        return None
+    here = family(current)
+    start = have.index(here) if here in have else -1
+    return have[(start + 1) % len(have)]
 
 
 def available_models(models_dir: Path | None = None) -> list[str]:
@@ -89,28 +160,51 @@ def available_models(models_dir: Path | None = None) -> list[str]:
 
 
 def resolve_model_arg(arg: str) -> str:
-    """--model FILE, or a family name (qwen3.8, ornith) for its file in models/."""
+    """--model FILE, or a family name (qwen3.8, ornith, qwen4) for its file in
+    models/."""
     if arg in MODELS:
         return str(MODELS[arg]["model"])
     return arg
 
+def with_family(values: dict, name: str | None = None) -> dict:
+    """The form's values with its model family's launch defaults *underneath*
+    (#576): a preset that does not name a context, a chunk or a KV mix gets the
+    ones the chosen model was measured with, and a value the preset or profile
+    does name wins."""
+    model = values.get("model")
+    fam = name or (family(model) if model else "qwen3.8")
+    return {**schema.defaults(), **family_defaults(fam), **values}
+
+
 PRESETS: dict[str, dict] = {
+    # A preset is the difference from the engine's defaults (#576): what it does
+    # not name - the context, the chunk, the KV mix, the host caches - follows
+    # the model it is started on, so "coding-agent" means the same recipe on the
+    # 27B's 128k, on Ornith's 128k and on Qwen4's 200k.
     "default": {**schema.defaults(), "ctx": 8192},
-    "coding-agent": {**schema.defaults(), "ctx": 131072, "temperature": 0.6, "top_p": 0.95, "top_k": 20,
-                     "repeat_penalty": 1.1, "repeat_last_n": 1024, "max_tokens": 16384},
-    "long-context": {**schema.defaults(), "ctx": 131072, "kv_k4_layers": "none", "cache_ram": 4096,
-                     "temperature": 0.6, "top_p": 0.95, "top_k": 20, "repeat_penalty": 1.1,
+    "coding-agent": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "repeat_penalty": 1.1,
                      "repeat_last_n": 1024, "max_tokens": 16384},
-    "fast": {**schema.defaults(), "ctx": 32768, "cache_ram": 0, "kv_ram": 0},
-    "vision": {**schema.defaults(), "ctx": 131072, "temperature": 0.6, "top_p": 0.95, "top_k": 20,
-               "repeat_penalty": 1.1, "repeat_last_n": 1024, "max_tokens": 16384},
+    "long-context": {"kv_k4_layers": "none", "cache_ram": 4096, "temperature": 0.6, "top_p": 0.95,
+                     "top_k": 20, "repeat_penalty": 1.1, "repeat_last_n": 1024, "max_tokens": 16384},
+    "fast": {"ctx": 32768, "cache_ram": 0, "kv_ram": 0},
+    "vision": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "repeat_penalty": 1.1,
+               "repeat_last_n": 1024, "max_tokens": 16384},
     # the MoE model (#527): its own file; K4/V4 (no measurable NLL cost, 10 %
     # faster at depth, #516), a 1024 chunk for long prompts (the 128k prefill
     # in 97 vs 127 s, #516); MTP drafts 1 token per step on it by itself (#496)
-    "moe-chat": {**schema.defaults(), "model": str(MODELS["ornith"]["model"]), "ctx": 32768, "kv_k4": True},
-    "moe-coding-agent": {**schema.defaults(), "model": str(MODELS["ornith"]["model"]), "ctx": 131072,
-                         "chunk": 1024, "kv_k4": True, "temperature": 0.6, "top_p": 0.95, "top_k": 20,
+    "moe-chat": {"model": str(MODELS["ornith"]["model"]), "ctx": 32768, "kv_k4": True},
+    "moe-coding-agent": {"model": str(MODELS["ornith"]["model"]), "ctx": 131072, "chunk": 1024,
+                         "kv_k4": True, "temperature": 0.6, "top_p": 0.95, "top_k": 20,
                          "repeat_penalty": 1.1, "repeat_last_n": 1024, "max_tokens": 16384},
+    # Qwen4-35B-A3B (#573, #576): its own file; the long-context recipe is the
+    # one measured at 200k (bench/results/qwen4-context-576.txt), the chat one
+    # inside the measured sweet spot (a 12k decode is 24 ms/token)
+    "qwen4-chat": {"model": str(MODELS["qwen4"]["model"]), "ctx": 32768, "chunk": 2048,
+                   "cache_ram": 1024, "kv_ram": 4096},
+    "qwen4-long-context": {"model": str(MODELS["qwen4"]["model"]), "ctx": 202752, "chunk": 2048,
+                           "cache_ram": 1024, "kv_ram": 4096, "temperature": 0.6, "top_p": 0.95,
+                           "top_k": 20, "repeat_penalty": 1.1, "repeat_last_n": 1024,
+                           "max_tokens": 16384},
 }
 
 

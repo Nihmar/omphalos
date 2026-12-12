@@ -1,0 +1,23 @@
+# Qwen4-35B-A3B (UD-Q4_K_M): the largest usable context on the 16 GB card, one line per configuration.
+# tools/check_max_context.py: VRAM/GTT after load and peak over one prompt + decode; --cache-ram 0,
+# greedy, one MTP draft per step (the engine's per-model default, #496), the engine's default KV mix
+# (K Q8 + V Q4 everywhere, K4 on 3 of its 10 attention layers).  RX 9060 XT 16 GB, desktop active,
+# ROCm 7.16, engine main 67c41a1.  Prompt: the first N ids of a 271k-token corpus (a wiki text plus
+# this repository's docs and sources; the .omph is 32.8 GiB on a 31 GiB machine, so the page cache
+# decides a cold cell - see the load probes below).
+ctx 202752, mixed, mtp, prompt 200000, generate 128, qwen4 UD-Q4_K_M, MTP, default KV mix: load 16062 MiB, peak 16126 MiB (gtt 91 -> 125), prefill 622.4 s (321 t/s), decode 40.7 ms/token, prompt+generated 200000+128, stop length, wall 628 s; llama.cpp: v0.6.0 b11429 @ d8123504 (pin)
+ctx 202752, mixed, mtp, prompt 200000, generate 128, same, --chunk 2048: load 16133 MiB, peak 16189 MiB (gtt 618 -> 636), prefill 525.9 s (380 t/s), decode 42.3 ms/token, prompt+generated 200000+128, stop length, wall 531 s; llama.cpp: v0.6.0 b11429 @ d8123504 (pin)
+ctx 262144, mixed, mtp, prompt 250000, generate 64, qwen4 UD-Q4_K_M, MTP, --chunk 2048: load 16178 MiB, peak 16218 MiB (gtt 610 -> 610), prefill 765.9 s (326 t/s), decode 63.4 ms/token, prompt+generated 250000+64, stop length, wall 770 s; llama.cpp: v0.6.0 b11429 @ d8123504 (pin)
+# Load probes: the same server, the first 512 ids of golden10k/tokens.txt + 8 generated, one after
+# the other, so both read the same warm page cache.  A COLD first probe measured 144 t/s of prefill
+# at 262,144 and 359 at 202,752: the file's pages, not the context, decide that cell.  71 s is what
+# a start costs with the pages gone - the file is read back before the first token.
+load probe, ctx 202752, chunk 512: load 71 s, vram 15930 MiB, prefill (512 tokens) 0.41 s (1236 t/s), decode 12.2 ms/token
+load probe, ctx 262144, chunk 512: load 71 s, vram 15956 MiB, prefill (512 tokens) 0.43 s (1204 t/s), decode 12.0 ms/token
+load probe, ctx 202752, chunk 2048, --cache-ram 1024 --kv-ram 4096 (the TUI's form): load 71 s, vram 16142 MiB, prefill (512 tokens) 0.44 s (1165 t/s), decode 12.4 ms/token
+# The 200,000-token rows: 202,752 is the recommended capacity (a 200k prompt + its answer, 178 MiB
+# of VRAM spare).  262,144 holds 25 % more and answers a 250k prompt with 86 MiB spare, at 14 % less
+# prefill and 40 % less decode: the KV reserve comes out of the expert cache (13 fewer experts per
+# layer on the card).  The chunk-512 200k row was measured with the file's pages still half cold, so
+# its prefill (321 t/s) is not the clean comparison: at 32,768 tokens, both warm, chunk 512 is 960
+# and chunk 2048 1250 t/s (qwen4-launch-576.txt).

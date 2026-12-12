@@ -50,7 +50,9 @@ def test_command_of_the_defaults_is_minimal() -> None:
 
 
 def test_command_of_the_coding_agent_recipe() -> None:
-    values = {**profiles.PRESETS["coding-agent"], "model": "m.omph"}
+    # #576: the recipe carries the sampling; the launch options come from the
+    # model it runs on (the 27B here, so its 128k and its chunk)
+    values = profiles.with_family({**profiles.PRESETS["coding-agent"], "model": "m.omph"})
     _, argv = schema.build_command(values)
     assert argv[argv.index("--temp") + 1] == "0.6"
     assert argv[argv.index("--repeat-penalty") + 1] == "1.1"
@@ -152,14 +154,62 @@ def test_profiles_round_trip(tmp_path, monkeypatch) -> None:
 
 
 def test_the_model_families_and_the_moe_presets() -> None:
-    """#527: the family by the file name, the switch, and the MoE presets'
+    """#527/#576: the family by the file name, the switch, and the MoE presets'
     command (its model, K4/V4, a 1024 chunk for the coding agent, no drafter)."""
     assert profiles.family("models/Ornith-1.5-35B-A3B-Q4_K_M.omph") == "ornith"
+    assert profiles.family("models/Qwen4-35B-A3B-UD-Q4_K_M.omph") == "qwen4"
     assert profiles.family("models/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.omph") == "qwen3.8"
     assert profiles.family("") == "qwen3.8"
     moved = profiles.switch_model({**schema.defaults(), "chat_template": "sharp", "ctx": 4096}, "ornith")
-    assert moved["chat_template"] == "original" and moved["ctx"] == 4096 and moved["dflash"] == ""
+    assert moved["chat_template"] == "original" and moved["dflash"] == ""
+    assert moved["ctx"] == profiles.family_defaults("ornith")["ctx"], "the family's own context"
     env, argv = schema.build_command(profiles.PRESETS["moe-coding-agent"], "omph-server")
     assert "Ornith-1.5-35B-A3B-Q4_K_M.omph" in argv[1]
     assert env.get("OMPH_KV_K4") == "1" and argv[argv.index("--chunk") + 1] == "1024"
     assert "--dflash" not in argv and "--mmproj" not in argv
+
+
+def test_a_family_proposes_its_measured_launch_defaults() -> None:
+    """#576: picking a model proposes the settings it was measured with - the
+    200k context and the 2048-token chunk for Qwen4, K4/V4 for Ornith, the
+    dense model's 128k and DFlash2 - and the previous model's choices do not
+    leak into the next one (Ornith's K4/V4 everywhere, its 1024 chunk)."""
+    qwen4 = profiles.switch_model({**schema.defaults(), "temperature": 0.6}, "qwen4", "m.omph")
+    assert qwen4["model"] == "m.omph"
+    assert qwen4["ctx"] == 202752 and qwen4["chunk"] == 2048
+    assert qwen4["cache_ram"] == 1024 and qwen4["kv_ram"] == 4096
+    assert qwen4["kv_k4"] is False, "the 27B's K4 mix, not Ornith's K4 everywhere"
+    assert qwen4["temperature"] == 0.6, "the sampling choices are the user's"
+    back = profiles.switch_model({**qwen4, "ctx": 4096}, "qwen3.8", "d.omph")
+    assert back["ctx"] == 131072 and back["chunk"] == 512 and back["kv_k4"] is False
+    ornith = profiles.switch_model(back, "ornith", "o.omph")
+    assert ornith["kv_k4"] is True and ornith["ctx"] == 131072
+    assert ornith["temperature"] == 0.6
+    # and the command the form builds carries them
+    env, argv = schema.build_command(profiles.switch_model({**schema.defaults()}, "qwen4", "q.omph"),
+                                     "omph-server")
+    assert argv[argv.index("--ctx") + 1] == "202752" and argv[argv.index("--chunk") + 1] == "2048"
+    assert argv[argv.index("--cache-ram") + 1] == "1024" and argv[argv.index("--kv-ram") + 1] == "4096"
+    assert "--dflash" not in argv and "--mmproj" not in argv and "OMPH_KV_K4" not in env
+
+
+def test_f6_cycles_through_the_models_that_are_there(tmp_path, monkeypatch) -> None:
+    """Three models now (#576): F6 walks the families whose file exists, in
+    order, and skips the ones that are not in models/."""
+    here = tmp_path / "models"
+    here.mkdir()
+    names = {"qwen3.8": "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.omph", "ornith": "Ornith-1.5-35B-A3B-Q4_K_M.omph",
+             "qwen4": "Qwen4-35B-A3B-UD-Q4_K_M.omph"}
+    for name in names.values():
+        (here / name).write_bytes(b"")
+    monkeypatch.setattr(profiles, "REPO_MODELS", here)
+    for family, name in names.items():
+        monkeypatch.setitem(profiles.MODELS, family, {"model": here / name, "dflash": None, "mmproj": None})
+    assert profiles.families_with_models() == ["qwen3.8", "ornith", "qwen4"]
+    assert profiles.next_family(str(here / names["qwen3.8"])) == "ornith"
+    assert profiles.next_family(str(here / names["ornith"])) == "qwen4"
+    assert profiles.next_family(str(here / names["qwen4"])) == "qwen3.8"
+    (here / names["ornith"]).unlink()
+    assert profiles.next_family(str(here / names["qwen3.8"])) == "qwen4", "a family without a file is skipped"
+    (here / names["qwen4"]).unlink()
+    assert profiles.next_family(str(here / names["qwen3.8"])) is None, "nothing else to switch to"
