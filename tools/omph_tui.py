@@ -246,7 +246,8 @@ class ProfileScreen(ModalScreen):
     def _describe(values: dict) -> str:
         temp = float(values.get("temperature") or 0)
         sampler = "greedy" if temp <= 0 else f"{temp:g}/{values.get('top_p')}/{values.get('top_k')}"
-        parts = [sampler, f"ctx {values.get('ctx')}"]
+        ctx = values.get("ctx")
+        parts = [sampler, f"ctx {ctx}" if ctx else "ctx: the model's"]
         if float(values.get("repeat_penalty") or 1) != 1:
             parts.append(f"repeat {float(values['repeat_penalty']):g} n={values.get('repeat_last_n')}")
         if values.get("dflash"):
@@ -320,7 +321,7 @@ class HelpScreen(ModalScreen):
     KEYS = (("s / F2", "start the server with the form's options"),
             ("x / F3", "stop it (and its process group)"),
             ("r / F5", "restart"),
-            ("m / F6", "switch the model (Qwen3.8 <-> Ornith): its files, the rest kept"),
+            ("m / F6", "switch the model (Qwen3.8 -> Ornith -> Qwen4): its files and its measured defaults"),
             ("p / F7", "profiles: load, save, delete"),
             ("c / F9", "the command that will run, with the pre-flight checks"),
             ("y / F10", "copy that command"),
@@ -622,8 +623,9 @@ class OmphTui(App):
     def apply(self, values: dict) -> None:
         # a profile without a model keeps the form's (the presets name none but
         # the MoE ones); its empty file fields take that model family's files
+        # and the launch options it does not name take that family's (#576)
         values = {**values, "model": values.get("model") or self.values.get("model", "")}
-        self.values = profiles.with_files({**schema.defaults(), **values})
+        self.values = profiles.with_files(profiles.with_family(values))
         for pane in self.forms.values():
             pane.set_values(self.values)
         self.refresh_chips()
@@ -826,9 +828,16 @@ class OmphTui(App):
         if not self.is_mounted or not self.chips.is_mounted:
             return
         running = self.server.running()
-        est = srv.vram_estimate(self.collect())
+        values = self.collect()
+        est = srv.vram_estimate(values)
         used, total = srv.vram()
         free = f"{(total - (used or 0)) / 1024 ** 3:.1f}" if total else "?"
+        if profiles.moe(values.get("model")):
+            # a MoE model fills the card by design: what the form can get wrong is
+            # the host RAM the experts it cannot hold are pinned in (#512, #576)
+            footprint = f"[yellow]host pinned est. {srv.pinned_gib(values):.1f} GiB / {free} GiB free[/yellow]"
+        else:
+            footprint = f"[yellow]VRAM est. {est:.1f} / {free} GiB free[/yellow]"
         state = "[green]● running[/green]" if running else ("[yellow]● demo[/yellow]" if self.demo_thread
                                                             else "[red]● stopped[/red]")
         uptime = ""
@@ -843,8 +852,7 @@ class OmphTui(App):
                     f"ctx {self.values.get('ctx')}{uptime}")
         else:
             text = (f"{state} [b]{escape(model)}[/b] · {self.values.get('host')}:{self.values.get('port')} · "
-                    f"ctx {self.values.get('ctx')}{uptime} · "
-                    f"[yellow]VRAM est. {est:.1f} / {free} GiB free[/yellow]")
+                    f"ctx {self.values.get('ctx')}{uptime} · {footprint}")
         if text != self.chips_text:  # a slow ssh link should not get a redraw per tick
             self.chips_text = text
             self.chips.update(text)
@@ -890,7 +898,8 @@ class OmphTui(App):
     @on(Select.Changed, "#model-pick")
     def model_picked(self, event: Select.Changed) -> None:
         """The model picker (#532): the chosen file, its family's drafter and
-        encoder, the rest of the form kept."""
+        encoder and launch defaults (ctx, chunk, KV mix, host caches, #576),
+        the sampling choices kept."""
         path = event.value
         if path is Select.BLANK or not path or path == self.collect().get("model"):
             return
@@ -899,10 +908,14 @@ class OmphTui(App):
         self.logview.write("[dim]model switched; F9 shows the command[/dim]")
 
     def action_switch_model(self) -> None:
-        """F6: the form on the other model (#527) - its files, every other
-        choice kept but what it cannot run; F9 shows the command."""
+        """F6: the form on the next model that has a file (#527, #576: three
+        models now, so it cycles) - its files and its measured launch defaults,
+        the sampling choices kept; F9 shows the command."""
         current = self.collect()
-        to = "qwen3.8" if profiles.family(current.get("model")) == "ornith" else "ornith"
+        to = profiles.next_family(current.get("model"))
+        if to is None:
+            self.notify("no other model in models/: set the model field", severity="warning")
+            return
         values = profiles.switch_model(current, to)
         if not values.get("model"):
             self.notify(f"no {to} model in models/: set the model field", severity="warning")
@@ -1078,7 +1091,10 @@ def main() -> None:
     files = profiles.default_files(profiles.family(model))
     dflash = resolve_file(args.dflash, values.get("dflash"), files["dflash"])
     mmproj = resolve_file(args.mmproj, values.get("mmproj"), files["mmproj"])
-    values = {**values, "model": model, "dflash": dflash, "mmproj": mmproj}
+    # the launch options follow the model (#576): a profile that does not name
+    # them gets the ones the chosen family was measured with - a Qwen4 start
+    # proposes its 202,752-token context and 2048 chunk, not the 27B's
+    values = profiles.with_family({**values, "model": model, "dflash": dflash, "mmproj": mmproj})
     app = OmphTui(values, binary=args.binary, exec_command=args.exec_command, demo_file=args.demo,
                   poll=args.poll, demo_delay=args.demo_delay)
 

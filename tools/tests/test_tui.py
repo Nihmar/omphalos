@@ -167,8 +167,9 @@ def test_profiles_screen_loads_a_preset(tmp_path) -> None:
 
 
 def test_the_model_key_switches_the_family_and_keeps_the_rest(tmp_path, monkeypatch) -> None:
-    """m / F6 (#527): the other model's files, the user's other choices kept,
-    and what the target cannot run fixed (Qwen Sharp on the Qwen3.5 template)."""
+    """m / F6 (#527, #576): the other model's files *and* its measured launch
+    defaults (ctx, chunk, KV mix), the user's other choices kept, and what the
+    target cannot run fixed (Qwen Sharp on the Qwen3.5 template)."""
     fixture(tmp_path)
     dense = tmp_path / "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.omph"
     moe = tmp_path / "Ornith-1.5-35B-A3B-Q4_K_M.omph"
@@ -177,10 +178,13 @@ def test_the_model_key_switches_the_family_and_keeps_the_rest(tmp_path, monkeypa
         f.write_text("x")
     monkeypatch.setitem(profiles.MODELS, "qwen3.8", {"model": dense, "dflash": drafter, "mmproj": None})
     monkeypatch.setitem(profiles.MODELS, "ornith", {"model": moe, "dflash": None, "mmproj": None})
+    # two models for this test: the cycle of three is test_tui_schema's
+    monkeypatch.setitem(profiles.MODELS, "qwen4", {"model": tmp_path / "not-here.omph", "dflash": None,
+                                                   "mmproj": None})
 
     async def run() -> None:
         app = omph_tui.OmphTui({**schema.defaults(), "model": str(dense), "dflash": str(drafter), "ctx": 65536,
-                                "chat_template": "sharp", "port": 7070},
+                                "chat_template": "sharp", "port": 7070, "temperature": 0.7},
                                binary="engine/build/omph-server", demo_file=str(tmp_path / "server.log"),
                                demo_delay=0.0, poll=0.02)
         async with app.run_test(size=(140, 46)) as pilot:
@@ -189,10 +193,12 @@ def test_the_model_key_switches_the_family_and_keeps_the_rest(tmp_path, monkeypa
             await pilot.pause(0.2)
             assert app.values["model"] == str(moe) and app.values["dflash"] == ""
             assert app.values["chat_template"] == "original", "sharp is Qwen3.8's"
-            assert app.values["ctx"] == 65536 and app.values["port"] == 7070, "the other choices kept"
+            assert app.values["port"] == 7070 and app.values["temperature"] == 0.7, "the other choices kept"
+            assert app.values["ctx"] == 131072 and app.values["chunk"] == 1024, "Ornith's own defaults"
             await pilot.press("f6")
             await pilot.pause(0.2)
             assert app.values["model"] == str(dense) and app.values["dflash"] == str(drafter)
+            assert app.values["chunk"] == 512, "the dense model's own chunk"
 
     asyncio.run(run())
 
@@ -360,7 +366,7 @@ def test_the_model_picker_lists_models_and_switches(tmp_path, monkeypatch) -> No
             picker.value = str(moe)
             await pilot.pause(0.2)
             assert app.values["model"] == str(moe) and app.values["dflash"] == ""
-            assert app.values["ctx"] == 65536, "the rest of the form kept"
+            assert app.values["ctx"] == 131072, "the picked model's own context (#576)"
 
     asyncio.run(run())
 

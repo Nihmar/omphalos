@@ -19,6 +19,7 @@ from tui import profiles
 QWEN = "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.omph"
 DFLASH = "Qwen3.8-27B-DFlash2-Q4_K_M.omph"
 ORNITH = "Ornith-1.5-35B-A3B-Q4_K_M.omph"
+QWEN4 = "Qwen4-35B-A3B-UD-Q4_K_M.omph"
 
 
 @pytest.fixture(autouse=True)
@@ -45,26 +46,30 @@ def test_the_default_is_the_checkout() -> None:
     assert mod.REPO_MODELS == Path(mod.__file__).resolve().parents[2] / "models"
     assert mod.MODELS["qwen3.8"]["model"] == mod.REPO_MODELS / QWEN
     assert mod.MODELS["ornith"]["model"] == mod.REPO_MODELS / ORNITH
+    assert mod.MODELS["qwen4"]["model"] == mod.REPO_MODELS / QWEN4
 
 
 def test_the_env_moves_the_picker_and_the_defaults(tmp_path) -> None:
     models = tmp_path / "somewhere" / "models"
     models.mkdir(parents=True)
-    for name in (QWEN, DFLASH, ORNITH):
+    for name in (QWEN, DFLASH, ORNITH, QWEN4):
         (models / name).write_bytes(b"")
 
     mod = load(models)
     assert mod.REPO_MODELS == models
     assert mod.MODELS["qwen3.8"]["model"] == models / QWEN
-    # the picker: the two loadable models, the drafter left out (#532)
-    assert [Path(p).name for p in mod.available_models()] == [ORNITH, QWEN]
+    # the picker: the loadable models, the drafter left out (#532)
+    assert [Path(p).name for p in mod.available_models()] == [ORNITH, QWEN, QWEN4]
     # the form's defaults: this family's files that are there, "" for the ones
-    # that are not (the encoder; and Ornith has neither drafter nor encoder)
+    # that are not (the encoder; and the MoE models have neither drafter nor
+    # encoder)
     assert mod.default_files("qwen3.8") == {"model": str(models / QWEN),
                                             "dflash": str(models / DFLASH), "mmproj": ""}
     assert mod.default_files("ornith") == {"model": str(models / ORNITH), "dflash": "", "mmproj": ""}
+    assert mod.default_files("qwen4") == {"model": str(models / QWEN4), "dflash": "", "mmproj": ""}
     # `--model qwen3.8` is that directory's file too
     assert mod.resolve_model_arg("qwen3.8") == str(models / QWEN)
+    assert mod.resolve_model_arg("qwen4") == str(models / QWEN4)
 
 
 def test_nothing_to_find_is_not_an_error(tmp_path) -> None:

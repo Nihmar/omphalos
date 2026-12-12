@@ -29,8 +29,6 @@ from pathlib import Path
 
 from . import profiles
 
-KIB_PER_TOKEN = 26 * 1024       # the default K/Q8 + V/Q4 cache, #58's 0.87 GB at 32k
-MOE_KIB_PER_TOKEN = 8.5          # the MoE model's (10 attention layers, 2 KV heads; K8/V4, #516)
 MOE_MARGIN_GIB = 0.75            # what the engine's auto expert budget leaves free (#495)
 MTP_MIB = 352                     # the MTP block's weights
 DFLASH_MIB = 1100                 # the DFlash2 drafter's weights (Q4_K_M)
@@ -93,21 +91,73 @@ def vram() -> tuple[int | None, int | None]:
     return (None, None)
 
 
-def vram_estimate(values: dict) -> float:
-    """A rough GiB figure for the settings of a form: the weights plus the KV
-    the context needs plus the drafter. An estimate, not a promise."""
+def free_gib() -> float | None:
+    """The card's free VRAM in GiB (None when sysfs says nothing)."""
+    used, total = vram()
+    if not total:
+        return None
+    return (total - (used or 0)) / 1024 ** 3
+
+
+def host_available_gib() -> float | None:
+    """MemAvailable in GiB: what the pinned expert copies and caches can use."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024 ** 2
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def kv_gib(values: dict) -> float:
+    """The KV cache the context asks for, by the family's measured KiB per token
+    (qwen4's includes its indexer's pooled keys, #576)."""
+    ctx = int(values.get("ctx") or 8192)
+    kib = float(profiles.FAMILIES[profiles.family(values.get("model"))]["kib_per_token"])
+    return ctx * kib / 1024 ** 2
+
+
+def resident_gib(values: dict) -> float:
+    """The weights that have to be in RAM or VRAM: the .omph's size, less what a
+    family keeps in the file and reads on demand (qwen4's per-layer embedding
+    table, #573)."""
     model = str(values.get("model") or "")
     path = Path(model)
-    weights = path.stat().st_size / 1024 ** 3 if model and path.is_file() else 11.3
-    ctx = int(values.get("ctx") or 8192)
-    kib = MOE_KIB_PER_TOKEN if profiles.family(model) == "ornith" else KIB_PER_TOKEN / 1024
-    kv = ctx * kib / 1024 ** 2
+    total = path.stat().st_size / 1024 ** 3 if model and path.is_file() else 11.3
+    keep = profiles.FAMILIES[profiles.family(model)]["resident_gib"]
+    return total if keep is None else min(total, float(keep))
+
+
+def extra_gib(values: dict) -> float:
+    """The drafter's weights (the MTP block, or DFlash2's)."""
     extra = 0.0
     if not values.get("no_mtp"):
         extra += MTP_MIB / 1024
     if values.get("dflash"):
         extra += DFLASH_MIB / 1024
-    return weights + kv + extra
+    return extra
+
+
+def vram_estimate(values: dict) -> float:
+    """A rough GiB figure for the settings of a form: the weights the card holds,
+    the KV the context needs and the drafter. An estimate, not a promise. A MoE
+    family fills the card by design (its experts spill to host RAM), so its device
+    weights are what is free, less the margin -- `pinned_gib` is the rest."""
+    kv, extra = kv_gib(values), extra_gib(values)
+    if profiles.moe(values.get("model")):
+        free = free_gib()
+        return ((free - MOE_MARGIN_GIB) if free else 0.0) + kv + extra
+    return resident_gib(values) + kv + extra
+
+
+def pinned_gib(values: dict) -> float:
+    """The host RAM a MoE family pins for the experts that do not fit the card
+    (#495, #512): the weights and KV that have nowhere else to be."""
+    free = free_gib()
+    if free is None:
+        return 0.0
+    return max(0.0, resident_gib(values) + kv_gib(values) + MOE_MARGIN_GIB + extra_gib(values) - free)
 
 
 def preflight(values: dict, exclude_pids: Iterable[int] = ()) -> list[tuple[str, str, str]]:
@@ -138,13 +188,16 @@ def preflight(values: dict, exclude_pids: Iterable[int] = ()) -> list[tuple[str,
                   else ("ok", "servers", "no other omph-server"))
     est = vram_estimate(values)
     used, total = vram()
-    if total and profiles.family(model) == "ornith":
-        # the MoE model fits by design: the engine fills the free VRAM and pins
+    if total and profiles.moe(model):
+        # a MoE model fits by design: the engine fills the free VRAM and pins
         # the experts that do not fit in host RAM (#495, #512)
         free = (total - (used or 0)) / 1024 ** 3
-        pinned = max(0.0, est + MOE_MARGIN_GIB - free)
-        level = "warn" if pinned > 10 else "ok"
+        pinned = pinned_gib(values)
+        avail = host_available_gib()
+        level = "warn" if (avail is not None and pinned > avail - 2.0) or pinned > 10 else "ok"
         detail = f"MoE: fills {free:.1f} GiB free, ~{pinned:.1f} GiB of experts pinned in host RAM"
+        if avail is not None:
+            detail += f" ({avail:.1f} GiB available)"
         checks.append((level, "vram", detail))
     elif total:
         free = (total - (used or 0)) / 1024 ** 3
