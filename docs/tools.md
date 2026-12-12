@@ -140,14 +140,25 @@ per request -- prompt, cached/restored, prefill and decode rates, drafts
 accepted, stop reason -- with the totals in the status line. It reads the
 server's own log, so it also shows the requests another client (pi, curl) sent.
 
+The form follows the model (#576). `tools/tui/profiles.py` holds a `FAMILIES`
+table with what a family costs (KiB of KV per token, whether it fills the card by
+design and pins the experts it cannot hold, the weights it keeps in the file)
+and the launch options this repository measured best for it, and picking a model
+- the `Model` tab's list, `m`/`F6`, or a profile - applies them: context, prefill
+chunk, KV mix and the host-RAM budgets, never the sampling choices. The title
+bar then shows the VRAM estimate for the dense model and the host RAM the pinned
+experts will take for a MoE one, and the pre-flight (`c`/`F9`) says the same next
+to this machine's available RAM.
+
 ![the wide layout](omph-tui-wide.svg)
 ![the narrow layout on a phone](omph-tui-narrow.svg)
 
 | option | default | effect |
 |---|---|---|
-| `--model FILE` | the profile's, else `models/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.omph` | the `.omph` to serve, or a model name - `qwen3.8`, `ornith` - for its file in `models/` (#532) |
-| `--dflash FILE` | the model family's: `models/Qwen3.8-27B-DFlash2-Q4_K_M.omph` when it exists, none for Ornith | the DFlash2 drafter `.omph` the form starts on (`--dflash ""` for the MTP head) |
-| `--mmproj FILE` | the model family's: `models/mmproj-Qwen3.8-27B-BF16.gguf` when it exists, none for Ornith | the vision encoder the form starts on, run on the CPU (`--mmproj ""` for no vision; #385) |
+| `--model FILE` | the profile's, else `models/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.omph` | the `.omph` to serve, or a model name - `qwen3.8`, `ornith`, `qwen4` - for its file in `models/` (#532) |
+| `--dflash FILE` | the model family's: `models/Qwen3.8-27B-DFlash2-Q4_K_M.omph` when it exists, none for the MoE models | the DFlash2 drafter `.omph` the form starts on (`--dflash ""` for the MTP head) |
+| `--mmproj FILE` | the model family's: `models/mmproj-Qwen3.8-27B-BF16.gguf` when it exists, none for the MoE models | the vision encoder the form starts on, run on the CPU (`--mmproj ""` for no vision; #385) |
+| `--profile NAME` | `coding-agent` | the profile to start the form from (see `tools/tui/profiles.py`: `default`, `coding-agent`, `long-context`, `fast`, `vision`, `moe-chat`, `moe-coding-agent` for Ornith (#527), and `qwen4-chat`, `qwen4-long-context` for Qwen4 (#576)) |
 | `--profile NAME` | `coding-agent` | the profile to start the form from (see `tools/tui/profiles.py`: `default`, `coding-agent`, `long-context`, `fast`, `vision`, and the MoE model's `moe-chat`, `moe-coding-agent`, #527) |
 | `--binary PATH` | `engine/build/omph-server` | the server to run (the AppImage's `AppRun` fills it in when you pass none, #534) |
 | `--exec CMD` | off | run this command instead of the server: a fake server for development |
@@ -164,7 +175,7 @@ button (the title bar, the modals):
 | `s` / `F2` | start the server with the form's options |
 | `x` / `F3` | stop it (and its process group) |
 | `r` / `F5` | restart |
-| `m` / `F6` | switch the model (Qwen3.8 <-> Ornith, #527): its files from `models/`, every other choice kept (Qwen Sharp falls back to `original` on Ornith); the `Model` tab's `switch model` list picks any `.omph` in `models/` the same way (#532) |
+| `m` / `F6` | switch the model (#527, #576): the next family whose file is in `models/` (Qwen3.8 -> Ornith -> Qwen4 -> ...), with its files *and* its measured launch defaults - the 27B's 128k and DFlash2, Ornith's K4/V4 and 1024 chunk, Qwen4's 202,752-token context and 2048 chunk - while the sampling choices stay; Qwen Sharp falls back to `original` on the two Qwen3.5/Qwen4 templates. The `Model` tab's `switch model` list picks any `.omph` in `models/` the same way (#532) |
 | `p` / `F7` | profiles: load a row, `s` saves the current form, `d` deletes |
 | `c` / `F9` | the command that will run, the `OMPH_*` line and the pre-flight checks (model, port, other servers, VRAM estimate) |
 | `y` / `F10` | copy that command to the clipboard |
