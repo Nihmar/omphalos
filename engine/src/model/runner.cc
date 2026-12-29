@@ -195,8 +195,9 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     const int64_t ffn_n = std::max(std::max(h_.n_ff, std::max(std::max(h_.n_ff_exp, h_.n_ff_shexp),
                                                                               h_.ssm_inner)),
                                                    topk * h_.n_ff_exp);
-                    const int64_t mtp_rows = mtp ? 2 * ne * 4 : 0;
-                    const int64_t per_token = 4 * ne * 4 + ne * 2 + fused * 4 + ssm_v * 4 + 2 * attn_q * 4 +
+                    const int64_t streams = h_.qwen4() ? h_.hc : 1;  // of x_ and the MTP h rows
+                    const int64_t mtp_rows = mtp ? streams * ne * 4 : 0;
+                    const int64_t per_token = (3 + streams) * ne * 4 + 2 * ne * 2 + fused * 4 + ssm_v * 4 + 2 * attn_q * 4 +
                                               2 * attn_kv * 4 + ffn_n * (4 + 4 + 2) +
                                               topk * (4 + ne * 4 + ne * 2 + ne * 4 + 4 + 4) + h_.n_expert * 4 +
                                               (h_.n_layer + 1) * topk * 4 + mtp_rows +
@@ -463,16 +464,15 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     if (h_.qwen4()) {
         // Hyper-connections (#573): the grouped norm's f16 input, the up
         // projection's gate, the low-rank pair's input and the scatter weights.
-        alloc(&xn_, T * h_.hc * ne * 4);
-        alloc(&hcg_, T * h_.hc * ne * 4);
-        alloc(&hclo_, T * h_.hc_low_rank * 4);
-        alloc(&hcinj_, T * h_.hc * 4);
-        alloc(&hcx16_, T * h_.hc * ne * 2);
-        // the per-layer embedding's temporaries (the conv padding fits the batch)
-        alloc(&ple_norm_, T * h_.hc * ne * 4);
+        const int64_t R = std::min(T, kHcRows);
         ple_hist_ = (h_.ple_conv_kernel - 1) * h_.ple_ngram;
-        ple_pad_rows_ = ple_hist_ + T;
-        alloc(&ple_pad_, ple_pad_rows_ * h_.hc * ne * 4);
+        alloc(&xn_, (ple_hist_ + R) * h_.hc * ne * 4);
+        alloc(&hcg_, R * h_.hc * ne * 4);
+        alloc(&hclo_, R * h_.hc_low_rank * 4);
+        alloc(&hcinj_, T * h_.hc * 4);
+        alloc(&hcx16_, R * h_.hc * ne * 2);
+        // a verification's per-layer embedding conv input, kept until commit()
+        alloc(&ple_pad_, (ple_hist_ + std::min(T, kQsaSpecRows)) * h_.hc * ne * 4);
         alloc(&ple_state_, ple_hist_ * h_.hc * ne * 4);
         if (hipMemset(ple_state_, 0, (size_t) ple_hist_ * h_.hc * ne * 4) != hipSuccess) {
             throw std::runtime_error("cannot zero the per-layer embedding state");
@@ -720,13 +720,12 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&mtp_vq_, (size_t) mtp_cap_ * attn_kv / 2);
         alloc(&mtp_vs_, (size_t) mtp_cap_ * h_.n_head_kv * nblk * 2);
         const int64_t hs = mtp_h_size();
-        alloc(&mtp_hlast_, (size_t) T * hs * 4);
-        alloc(&mtp_hin_, (size_t) T * hs * 4);
+        alloc(&mtp_h_, (size_t) (T + 1) * hs * 4);
         alloc(&mtp_pending_, (size_t) hs * 4);
         alloc(&mtp_g_, (size_t) hs * 4);
         if (h_.qwen4()) {
-            // hc * T rows of [e_norm; h_norm], f16
-            alloc(&mtp_cat_, (size_t) T * h_.hc * 2 * ne * 2);
+            // hc rows of [e_norm; h_norm] per token, f16
+            alloc(&mtp_cat_, (size_t) std::min(T, kHcRows) * h_.hc * 2 * ne * 2);
             // The MTP indexer only works while its cache maps positions to
             // rows one to one (mtp_window_ == 0, contexts <= 2*window + sinks).
             mtp_qsa_ = env_.mtp_qsa && mtp_window_ == 0 && mtp_L_.index_q.t != nullptr &&

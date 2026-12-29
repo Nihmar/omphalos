@@ -335,11 +335,10 @@ private:
     // res[t, s*ne + d] += blk[t*ne + d] * 2 * sigmoid(inj[t*hc + s]).
     bool hc_combine(const int64_t T, const float * blk, const float * inj);
     // The per-layer embedding of layer il: res_hc += gated + conv(gated).
-    bool ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0,
-                   const std::vector<int32_t> & toks);
+    bool ple_layer(const LayerWeights & L, int64_t T, int64_t pos0, const int32_t * toks, int64_t at);
     // The PLE table's rows for this forward, dequantized into ple_emb (T x
     // n_heads*head_dim).
-    bool ple_gather(const std::vector<int32_t> & toks, int64_t T, int64_t pos0);
+    bool ple_gather(const int32_t * toks, int64_t T, int64_t pos0, int64_t at);
     // The PLE conv history: reset at a new sequence, roll back after a
     // verification (the padded buffer still holds its rows).
     void ple_reset();
@@ -563,9 +562,12 @@ private:
     const float * hc_head_norm_ = nullptr;
     Mat hc_head_down_, hc_head_up_;
     // Hyper-connection scratch (the mix's lo / gate), allocated at load.
-    void * xn_ = nullptr;      // T x hc*ne: the grouped norm
-    void * hcg_ = nullptr;     // T x hc*ne: the up projection's gate
-    void * hclo_ = nullptr;    // T x hc_low_rank
+    // One residual row is hc*ne values, so the mixes run kHcRows tokens at a
+    // time instead of holding a 2048-token chunk's 80 KB per token (#578).
+    static constexpr int64_t kHcRows = 512;
+    void * xn_ = nullptr;      // (ple_hist_ + kHcRows) x hc*ne: the grouped norm, a prompt's PLE conv input
+    void * hcg_ = nullptr;     // kHcRows x hc*ne: the up projection's gate
+    void * hclo_ = nullptr;    // kHcRows x hc_low_rank
     void * hcinj_ = nullptr;   // T x hc
     // The per-layer embedding table stays in the file (10.7 GiB): one gather
     // of n_heads rows per token, read on demand (page cache) and dequantized.
@@ -575,8 +577,7 @@ private:
     void * ple_host_ = nullptr;      // pinned: the gathered quantized rows
     int64_t ple_cap_rows_ = 0;       // how many rows ple_host_ holds
     std::vector<int32_t> ple_rows_;  // the table rows of this forward
-    void * hcx16_ = nullptr;         // T x hc*ne f16: the mix's input
-    void * ple_norm_ = nullptr;      // T x hc*ne: the conv input
+    void * hcx16_ = nullptr;         // kHcRows x hc*ne f16: the mix's input
     // QSA (qwen4exp's full-attention layers): a pooled key per block of
     // compress_ratio positions, the raw keys of the incomplete block, and the
     // per-query selection mask (#573).
@@ -589,9 +590,9 @@ private:
     void * qsa_raw_ = nullptr;       // (3 + T) x 128 f32: history + this call
     void * qsa_q_ = nullptr;         // T x 4 x 128 f32: indexer queries
     static constexpr int64_t kQsaGroup = 128;  // tokens scored per launch (#578)
-    void * qsa_union_ = nullptr;     // ceil(T / 16) x qsa_stride_ u64: attention scratch (#578)
     void * qsa_scores_ = nullptr;    // min(T, kQsaGroup) x qsa_blocks_ f32
     void * qsa_mask_ = nullptr;      // T x qsa_stride_ u64
+    void * qsa_union_ = nullptr;     // ceil(T / 16) x qsa_stride_ u64: attention scratch (#578)
     int64_t qsa_raw_pos0_ = 0;       // position of qsa_raw_'s first row
     int64_t qsa_hist_ = 0;           // its rows before this call's keys
     // the state at the start of the forward: every layer's qsa_select reads
@@ -609,17 +610,15 @@ private:
     int64_t qsa_bak_pre_pos0_ = 0;
     int64_t qsa_bak_pre_hist_ = 0;
     int64_t qsa_bak_t_ = 0;
-    void * ple_pad_ = nullptr;       // (hist + T) x hc*ne: the conv input + history
+    void * ple_pad_ = nullptr;       // (hist + kQsaSpecRows) x hc*ne: a verification's conv input + history
     void * ple_state_ = nullptr;     // hist x hc*ne: the conv history (persistent)
-    int64_t ple_pad_rows_ = 0;       // the rows ple_pad_ holds
     int64_t ple_hist_ = 0;           // the history rows = (conv_kernel - 1) * ngram
     std::vector<int32_t> ple_prev_;  // the last n_gram-1 tokens, oldest first
     int64_t ple_prev_pos_ = -1;      // the position after the last of them
     bool ple_pending_ = false;       // a verification's PLE state awaits commit
     std::vector<int32_t> ple_pending_toks_;
     int64_t ple_pending_pos_ = 0;
-    int64_t ple_prev_token(const std::vector<int32_t> & toks, int64_t i, int64_t pos0,
-                           int64_t s) const;
+    int64_t ple_prev_token(const int32_t * toks, int64_t i, int64_t pos0, int64_t s) const;
     bool ple_allocated_ = false;
     uint32_t embd_type_ = 0;
     int64_t embd_row_bytes_ = 0;
@@ -671,8 +670,7 @@ private:
     void * mtp_ks_ = nullptr;
     void * mtp_vq_ = nullptr;
     void * mtp_vs_ = nullptr;
-    void * mtp_hlast_ = nullptr;    // output_norm(x) rows of the last forward (the h_p)
-    void * mtp_hin_ = nullptr;      // the h rows an MTP pass reads: h_{p-1} per position
+    void * mtp_h_ = nullptr;        // 1 + T h rows: h_{p-1} (from mtp_pending_), then the last forward's
     void * mtp_pending_ = nullptr;  // h of the last kept position (zeros at the start)
     void * mtp_g_ = nullptr;        // the MTP block's own normed output (chaining)
     std::vector<int32_t> last_toks_;

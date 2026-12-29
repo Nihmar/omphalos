@@ -34,19 +34,22 @@ bool Runner::hc_mix(const float * gamma, const Mat & down, const Mat & up, const
     const int64_t lr = h_.hc_low_rank;
     const int64_t hcd = hc * ne;
     auto * xn = static_cast<float *>(xn_);
-    // xn[t, s*ne + d] = rms_norm over d of x[t, s*ne + d] * gamma[s*ne + d]
-    // lo = silu(down @ xn / hc); gate = up @ lo; inject @ xn / hc
-    if (!omph::kernels::hc_norm(static_cast<const float *>(x_), gamma, xn, hcx16_, T, ne, hc,
-                                (float) h_.eps, nullptr) ||
-        !matmul(down, hcx16_, static_cast<float *>(hclo_), lr, hcd, T) ||
-        !omph::kernels::silu_f16(static_cast<const float *>(hclo_), h16_, T * lr, 1.0f / (float) hc,
-                                 nullptr) ||
-        !matmul(up, h16_, static_cast<float *>(hcg_), hcd, lr, T) ||
-        (inject != nullptr && !omph::kernels::hc_project(inject, xn, static_cast<float *>(hcinj_), T,
-                                                         hcd, hc, nullptr)) ||
-        !omph::kernels::hc_gated_mean(xn, static_cast<const float *>(hcg_), h16_, h16lo_, T, ne, hc,
-                                      nullptr)) {
-        return fail("hyper-connection mix failed");
+    for (int64_t t0 = 0; t0 < T; t0 += kHcRows) {
+        const int64_t n = std::min(kHcRows, T - t0);
+        __half * y = static_cast<__half *>(h16_) + t0 * ne;  // holds lo (lr <= ne) until the mean
+        // xn[t, s*ne + d] = rms_norm over d of x[t, s*ne + d] * gamma[s*ne + d]
+        // lo = silu(down @ xn / hc); gate = up @ lo; inject @ xn / hc
+        if (!omph::kernels::hc_norm(static_cast<const float *>(x_) + t0 * hcd, gamma, xn, hcx16_, n, ne, hc,
+                                    (float) h_.eps, nullptr) ||
+            !matmul(down, hcx16_, static_cast<float *>(hclo_), lr, hcd, n) ||
+            !omph::kernels::silu_f16(static_cast<const float *>(hclo_), y, n * lr, 1.0f / (float) hc, nullptr) ||
+            !matmul(up, y, static_cast<float *>(hcg_), hcd, lr, n) ||
+            (inject != nullptr &&
+             !omph::kernels::hc_project(inject, xn, static_cast<float *>(hcinj_) + t0 * hc, n, hcd, hc, nullptr)) ||
+            !omph::kernels::hc_gated_mean(xn, static_cast<const float *>(hcg_), y,
+                                          static_cast<__half *>(h16lo_) + t0 * ne, n, ne, hc, nullptr)) {
+            return fail("hyper-connection mix failed");
+        }
     }
     return true;
 }
@@ -61,11 +64,11 @@ bool Runner::hc_combine(const int64_t T, const float * blk, const float * inj) {
 
 // The predecessor token at position pos0 + i - s, or -1 when the history does
 // not reach it (before the sequence start).
-int64_t Runner::ple_prev_token(const std::vector<int32_t> & toks, const int64_t i,
+int64_t Runner::ple_prev_token(const int32_t * toks, const int64_t i,
                                const int64_t pos0, const int64_t s) const {
     const int64_t j = i - s;
     if (j >= 0) {
-        return toks[(size_t) j];
+        return toks[j];
     }
     if (ple_prev_pos_ != pos0 || (int64_t) ple_prev_.size() < -j) {
         return -1;
@@ -73,20 +76,20 @@ int64_t Runner::ple_prev_token(const std::vector<int32_t> & toks, const int64_t 
     return ple_prev_[ple_prev_.size() - (size_t) (-j)];
 }
 
-bool Runner::ple_gather(const std::vector<int32_t> & toks, const int64_t T, const int64_t pos0) {
+bool Runner::ple_gather(const int32_t * toks, const int64_t T, const int64_t pos0, const int64_t at) {
     const int64_t n_heads = h_.ple_n_heads;
     const int64_t per_gram = h_.ple_heads_per_ngram;
     const int64_t n_gram = h_.ple_ngram;
     const int64_t n_rows = T * n_heads;
     const int64_t eos = h_.ple_eos;
     const int64_t rows = (int64_t) ple_tb_->ne[1];
-    if (n_rows > ple_cap_rows_) {
+    if (at * n_heads + n_rows > ple_cap_rows_) {
         throw std::runtime_error("per-layer embedding gather larger than its buffer");
     }
     auto * rows_out = ple_rows_.data();
     for (int64_t i = 0; i < T; ++i) {
         int64_t ctx[8];
-        ctx[0] = toks[(size_t) i];
+        ctx[0] = toks[i];
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
             const int64_t t = ple_prev_token(toks, i, pos0, s);
@@ -110,13 +113,15 @@ bool Runner::ple_gather(const std::vector<int32_t> & toks, const int64_t T, cons
             }
         }
     }
-    // read the quantized rows, then one dequantize of all of them
+    // read the quantized rows, then one dequantize of all of them. The
+    // forward's earlier rows may still be read by the device: these go after.
+    auto * host = static_cast<uint8_t *>(ple_host_) + (size_t) (at * n_heads) * (size_t) ple_row_bytes_;
     for (int64_t r = 0; r < n_rows; ++r) {
         file_.read_data(*ple_tb_, (size_t) ple_rows_[(size_t) r] * (size_t) ple_row_bytes_,
-                        static_cast<uint8_t *>(ple_host_) + (size_t) r * (size_t) ple_row_bytes_,
+                        host + (size_t) r * (size_t) ple_row_bytes_,
                         (size_t) ple_row_bytes_, false);
     }
-    if (!omph::kernels::dequantize(ple_type_, ple_host_, cur_, n_rows * h_.ple_head_dim, false,
+    if (!omph::kernels::dequantize(ple_type_, host, cur_, n_rows * h_.ple_head_dim, false,
                                    nullptr)) {
         return fail("per-layer embedding dequant failed");
     }
@@ -159,15 +164,23 @@ bool Runner::ple_commit(const int64_t accepted) {
     return true;
 }
 
-bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0,
-                       const std::vector<int32_t> & toks) {
+// T <= kHcRows tokens whose residual rows start at row `at` of x_.
+bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0, const int32_t * toks,
+                       const int64_t at) {
     const int64_t ne = h_.n_embd;
     const int64_t hc = h_.hc;
     const int64_t channels = hc * ne;
     const int64_t hist = ple_hist_;
     const int64_t dil = h_.ple_ngram;
+    auto * x = static_cast<float *>(x_) + at * channels;
+    // the conv input: a verification's is kept for ple_commit, a prompt's takes
+    // xn_, free once the gate is out (#578)
+    auto * pad = static_cast<float *>(verifying_ ? ple_pad_ : xn_);
+    if (verifying_ && T > kQsaSpecRows) {
+        return fail("per-layer embedding: verification longer than its buffer");
+    }
     // emb: the 16 hash-table rows of each token, head after head
-    if (!ple_gather(toks, T, pos0)) {
+    if (!ple_gather(toks, T, pos0, at)) {
         return false;
     }
     if (!omph::kernels::cast_f32_to_f16(static_cast<const float *>(cur_), h16_, T * ne, nullptr)) {
@@ -179,7 +192,7 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
         return fail("per-layer embedding projections failed");
     }
     // key and the residual are both normed per stream, then dotted
-    if (!omph::kernels::hc_norm(static_cast<const float *>(x_), L.ple_norm_query,
+    if (!omph::kernels::hc_norm(x, L.ple_norm_query,
                                 static_cast<float *>(hcg_), nullptr, T, ne, hc, (float) h_.eps, nullptr) ||
         !omph::kernels::hc_norm(static_cast<const float *>(xn_), L.ple_norm_key,
                                 static_cast<float *>(xn_), nullptr, T, ne, hc, (float) h_.eps, nullptr) ||
@@ -195,36 +208,28 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
                                            static_cast<const float *>(hcinj_),
                                            static_cast<float *>(hcg_), T, ne, hc, nullptr) ||
         !omph::kernels::hc_norm(static_cast<const float *>(hcg_), L.ple_norm_conv,
-                                static_cast<float *>(ple_norm_), nullptr, T, ne, hc, (float) h_.eps,
+                                pad + hist * channels, nullptr, T, ne, hc, (float) h_.eps,
                                 nullptr)) {
         return fail("per-layer embedding norm failed");
     }
     // the conv input padded with the history the last forwards left
-    if (hipMemcpy(ple_pad_, ple_state_, (size_t) hist * (size_t) channels * 4,
-                  hipMemcpyDeviceToDevice) != hipSuccess ||
-        hipMemcpy(static_cast<uint8_t *>(ple_pad_) + (size_t) hist * channels * 4, ple_norm_,
-                  (size_t) T * (size_t) channels * 4, hipMemcpyDeviceToDevice) != hipSuccess) {
+    if (hipMemcpy(pad, ple_state_, (size_t) hist * (size_t) channels * 4, hipMemcpyDeviceToDevice) != hipSuccess) {
         return fail("per-layer embedding conv padding failed");
     }
-    if (!omph::kernels::ple_conv_add(static_cast<const float *>(ple_pad_), L.ple_conv_w,
-                                     static_cast<const float *>(x_),
-                                     static_cast<const float *>(hcg_),
-                                     static_cast<float *>(x_), T, hist, channels,
+    if (!omph::kernels::ple_conv_add(pad, L.ple_conv_w, x, static_cast<const float *>(hcg_), x, T, hist, channels,
                                      h_.ple_conv_kernel, dil, nullptr)) {
         return fail("per-layer embedding conv failed");
     }
     if (verifying_) {
         ple_pending_ = true;
-        ple_pending_toks_ = toks;
+        ple_pending_toks_.assign(toks, toks + T);
         ple_pending_pos_ = pos0;
     } else {
-        if (hipMemcpy(ple_state_, static_cast<const uint8_t *>(ple_pad_) +
-                                      (size_t) T * (size_t) channels * 4,
-                      (size_t) hist * (size_t) channels * 4, hipMemcpyDeviceToDevice) != hipSuccess) {
+        if (hipMemcpy(ple_state_, pad + T * channels, (size_t) hist * (size_t) channels * 4, hipMemcpyDeviceToDevice) != hipSuccess) {
             return fail("per-layer embedding state save failed");
         }
-        for (const int32_t t : toks) {
-            ple_prev_.push_back(t);
+        for (int64_t i = 0; i < T; ++i) {
+            ple_prev_.push_back(toks[i]);
             if ((int64_t) ple_prev_.size() > h_.ple_ngram - 1) {
                 ple_prev_.erase(ple_prev_.begin());
             }

@@ -676,8 +676,10 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
         }
         for (int64_t il = 0; il < h_.n_layer; ++il) {
             const LayerWeights & L = layers_[(size_t) il];
-            if (h_.is_ple(il) && !ple_layer(L, T, start_pos, toks)) {
-                return false;
+            for (int64_t t0 = 0; h_.is_ple(il) && t0 < T; t0 += kHcRows) {
+                if (!ple_layer(L, std::min(kHcRows, T - t0), start_pos + t0, toks.data() + t0, t0)) {
+                    return false;
+                }
             }
             // x = res_hc + mix(attn(res_hc)) then + mix(ffn(res_hc))
             if (env_.skip_blocks) {
@@ -731,7 +733,7 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
         }
         // MTP (#573): the trunk's final hyper-connection residual is the h the
         // block pairs with the next tokens.
-        if (mtp_ && hipMemcpy(mtp_hlast_, x_, (size_t) T * h_.hc * ne * 4,
+        if (mtp_ && hipMemcpy(static_cast<float *>(mtp_h_) + h_.hc * ne, x_, (size_t) T * h_.hc * ne * 4,
                               hipMemcpyDeviceToDevice) != hipSuccess) {
             return fail("mtp h failed");
         }
@@ -863,7 +865,7 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
     // MTP (#124): the h_p the block pairs with the next tokens, every row.
     if (mtp_) {
         if (!omph::kernels::rms_norm(static_cast<const float *>(x_), out_norm_,
-                                     static_cast<float *>(mtp_hlast_), T, ne, (float) h_.eps,
+                                     static_cast<float *>(mtp_h_) + ne, T, ne, (float) h_.eps,
                                      1.0f, nullptr)) {
             return fail("mtp h failed");
         }
