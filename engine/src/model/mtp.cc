@@ -95,6 +95,7 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
             return fail("mtp: input failed");
         }
         // the block's attention is one of the model's hyper-connection layers
+        hc_blk_ = nullptr;
         qsa_cur_ = nullptr;
         if (!hc_mix(L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inject, T)) {
             return fail("mtp: attention mix failed");
@@ -149,16 +150,12 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
     }
     if (h_.qwen4()) {
         // the same HC combine/FFN/combine as a trunk layer
-        if (!hc_combine(T, static_cast<const float *>(blk_), static_cast<const float *>(hcinj_))) {
-            return false;
-        }
+        hc_blk_ = static_cast<const float *>(blk_);
         if (!hc_mix(L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inject, T) ||
             !moe_ffn(L0, T)) {
             return fail("mtp: ffn failed");
         }
-        if (!hc_combine(T, static_cast<const float *>(cur_), static_cast<const float *>(hcinj_))) {
-            return false;
-        }
+        hc_blk_ = static_cast<const float *>(cur_);
     } else {
     // x = ffn(post_norm(x + attn)) + (x + attn), as a stack layer
     const LayerWeights & L = mtp_L_;

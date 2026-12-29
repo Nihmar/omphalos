@@ -58,9 +58,8 @@ bool q8_roundtrip_f16(const void * x, void * out, int64_t rows, int64_t k, int b
 // Hyper-connections keep `hc` residual streams of `ne` values per token.
 // The mix's normalized input: out[t, s*ne + d] = x[t, s*ne + d] * rsqrt(mean
 // over d of x^2 + eps) * w[s*ne + d] (w is the [ne, hc] gamma the converter
-// wrote as one vector, stream-major per token like x); also as f16 into
-// out_f16 unless null.
-bool hc_norm(const float * x, const float * w, float * out, void * out_f16, int64_t tokens, int64_t ne,
+// wrote as one vector, stream-major per token like x).
+bool hc_norm(const float * x, const float * w, float * out, int64_t tokens, int64_t ne,
              int64_t hc, float eps, hipStream_t stream);
 
 // The mixed stream: y[t*ne + d] = (1/hc) * sum over s of
@@ -108,11 +107,13 @@ bool hc_dot(const float * a, const float * b, float * out, int64_t tokens, int64
 bool ple_broadcast_gate(const float * v, const float * gate, float * out, int64_t tokens,
                         int64_t ne, int64_t hc, hipStream_t stream);
 
-// out[t*hc + s] = (1/hc) * sum over d of w[s*hc_dim + d] * x[t*hc_dim + d]:
-// the hyper-connection inject projection, f32 weights (the source's 4 rows are
-// too few for a tile GEMM).
-bool hc_project(const float * w, const float * x, float * out, int64_t tokens,
-                int64_t hc_dim, int64_t hc, hipStream_t stream);
+// The front of a hyper-connection mix in one launch (#578), for hc = 4 streams
+// of ne = 2048: the pending sub-layer output into the streams (hc_combine with
+// the previous mix's `inj`; blk null: nothing pending), hc_norm of the result
+// into xn and, as f16, xn_f16, and - inject [hc][hc*ne] not null - this mix's
+// scatter weights inj[t*hc + s] = (1/hc) * sum over i of inject[s][i] * xn[t][i].
+bool hc_pre(float * x, const float * blk, const float * gamma, const float * inject, float * inj, float * xn,
+            void * xn_f16, int64_t tokens, int64_t ne, int64_t hc, float eps, hipStream_t stream);
 
 // The qwen4exp MTP block's eh_proj input (#573): per token, the token
 // embedding normed with `enorm` [ne] repeated over the hc streams, and the

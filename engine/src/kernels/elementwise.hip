@@ -322,8 +322,8 @@ namespace {
 
 // One block per (token, stream): the rms over `ne` values and the gamma.
 __global__ void hc_norm_kernel(const float * __restrict__ x, const float * __restrict__ w,
-                               float * __restrict__ out, __half * __restrict__ out16, const long long ne,
-                               const long long hc, const float eps) {
+                               float * __restrict__ out, const long long ne, const long long hc,
+                               const float eps) {
     extern __shared__ float sdata[];
     const long long row = blockIdx.x;
     const long long stream = row % hc;
@@ -345,11 +345,7 @@ __global__ void hc_norm_kernel(const float * __restrict__ x, const float * __res
     }
     const float inv = 1.0f / sqrtf(sdata[0] / (float) ne + eps);
     for (long long i = threadIdx.x; i < ne; i += blockDim.x) {
-        const float v = xr[i] * inv * wr[i];
-        yr[i] = v;
-        if (out16 != nullptr) {
-            out16[row * ne + i] = __float2half(v);
-        }
+        yr[i] = xr[i] * inv * wr[i];
     }
 }
 
@@ -380,7 +376,8 @@ __global__ void hc_combine_kernel(float * __restrict__ res, const float * __rest
         const float b = blk[t * ne + d];
         for (long long s = 0; s < hc; ++s) {
             const float w = 2.0f / (1.0f + expf(-inject[t * hc + s]));
-            res[(t * hc + s) * ne + d] += b * w;
+            float & r = res[(t * hc + s) * ne + d];
+            r = fmaf(b, w, r);  // as hc_pre_kernel's
         }
     }
 }
@@ -418,13 +415,13 @@ __global__ void ple_conv_add_kernel(const float * __restrict__ padded, const flo
 
 } // namespace
 
-bool hc_norm(const float * x, const float * w, float * out, void * out_f16, const int64_t tokens,
-             const int64_t ne, const int64_t hc, const float eps, hipStream_t stream) {
+bool hc_norm(const float * x, const float * w, float * out, const int64_t tokens, const int64_t ne,
+             const int64_t hc, const float eps, hipStream_t stream) {
     if (x == nullptr || w == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
         return false;
     }
     hc_norm_kernel<<<(unsigned) (tokens * hc), kBlock, kBlock * sizeof(float), stream>>>(
-        x, w, out, reinterpret_cast<__half *>(out_f16), (long long) ne, (long long) hc, eps);
+        x, w, out, (long long) ne, (long long) hc, eps);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -574,39 +571,109 @@ bool hc_dot(const float * a, const float * b, float * out, const int64_t tokens,
     return hipGetLastError() == hipSuccess;
 }
 
-__global__ void hc_project_kernel(const float * __restrict__ w, const float * __restrict__ x,
-                                  float * __restrict__ out, const long long k, const long long hc,
-                                  const float scale) {
-    extern __shared__ float sdata[];
-    const long long row = blockIdx.x;
-    const long long t = blockIdx.y;
-    const float * wr = w + row * k;
-    const float * xr = x + t * k;
-    float acc = 0.0f;
-    for (long long i = threadIdx.x; i < k; i += blockDim.x) {
-        acc += wr[i] * xr[i];
-    }
-    sdata[threadIdx.x] = acc;
-    __syncthreads();
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if ((int) threadIdx.x < stride) {
-            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+// One workgroup per token, 1024 threads with two float4 of the hc*ne = 8192
+// values each: index i = tid + 1024 k is stream i / 512.
+constexpr int kHcThreads = 1024;
+constexpr int kHcStreams = 4;
+constexpr int kHcEmbd = 2048;
+
+__global__ __launch_bounds__(kHcThreads) void hc_pre_kernel(
+    float * __restrict__ x, const float * __restrict__ blk, const float * __restrict__ gamma,
+    const float * __restrict__ inject, float * __restrict__ inj, float * __restrict__ xn,
+    __half * __restrict__ xn16, const float eps) {
+    constexpr int kWaves = kHcThreads / 32;
+    constexpr int kV = kHcEmbd / 4;  // float4 per stream
+    __shared__ float part[kWaves][kHcStreams];
+    const long long t = blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    float4 * x4 = reinterpret_cast<float4 *>(x + t * kHcStreams * kHcEmbd);
+    const float4 * g4 = reinterpret_cast<const float4 *>(gamma);
+    float4 v[2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * kHcThreads;
+        v[k] = x4[i];
+        if (blk != nullptr) {
+            const float4 b = reinterpret_cast<const float4 *>(blk + t * kHcEmbd)[i % kV];
+            const float w = 2.0f / (1.0f + expf(-inj[t * kHcStreams + i / kV]));
+            v[k] = {fmaf(b.x, w, v[k].x), fmaf(b.y, w, v[k].y), fmaf(b.z, w, v[k].z), fmaf(b.w, w, v[k].w)};
+            x4[i] = v[k];
         }
-        __syncthreads();
+        float s = v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_xor(s, off);
+        }
+        if (lane == 0) {
+            part[wave][k] = s;
+        }
     }
-    if (threadIdx.x == 0) {
-        out[t * hc + row] = sdata[0] * scale;
+    __syncthreads();
+    // threads 0..511 hold streams 0 and 2, the others 1 and 3: 16 waves each
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        float s = lane < kWaves / 2 ? part[(wave & (kWaves / 2)) + lane][k] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_xor(s, off);
+        }
+        const float inv = 1.0f / sqrtf(s / (float) kHcEmbd + eps);
+        const int i = tid + k * kHcThreads;
+        const float4 g = g4[i];
+        v[k] = {v[k].x * inv * g.x, v[k].y * inv * g.y, v[k].z * inv * g.z, v[k].w * inv * g.w};
+        reinterpret_cast<float4 *>(xn + t * kHcStreams * kHcEmbd)[i] = v[k];
+        __half2 * h = reinterpret_cast<__half2 *>(xn16 + t * kHcStreams * kHcEmbd) + 2 * i;
+        h[0] = __floats2half2_rn(v[k].x, v[k].y);
+        h[1] = __floats2half2_rn(v[k].z, v[k].w);
+    }
+    if (inject == nullptr) {
+        return;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < kHcStreams; ++s) {
+        const float4 * w4 = reinterpret_cast<const float4 *>(inject + (long long) s * kHcStreams * kHcEmbd);
+        float d = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const float4 w = w4[tid + k * kHcThreads];
+            d += w.x * v[k].x + w.y * v[k].y + w.z * v[k].z + w.w * v[k].w;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            d += __shfl_xor(d, off);
+        }
+        if (lane == 0) {
+            part[wave][s] = d;
+        }
+    }
+    __syncthreads();
+    if (wave == 0) {
+#pragma unroll
+        for (int s = 0; s < kHcStreams; ++s) {
+            float d = part[lane][s];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d += __shfl_xor(d, off);
+            }
+            if (lane == 0) {
+                inj[t * kHcStreams + s] = d / (float) kHcStreams;
+            }
+        }
     }
 }
 
-bool hc_project(const float * w, const float * x, float * out, const int64_t tokens,
-                const int64_t hc_dim, const int64_t hc, hipStream_t stream) {
-    if (w == nullptr || x == nullptr || out == nullptr || tokens <= 0 || hc_dim <= 0 || hc <= 0) {
+bool hc_pre(float * x, const float * blk, const float * gamma, const float * inject, float * inj, float * xn,
+            void * xn_f16, const int64_t tokens, const int64_t ne, const int64_t hc, const float eps,
+            hipStream_t stream) {
+    if (x == nullptr || gamma == nullptr || xn == nullptr || xn_f16 == nullptr || tokens <= 0 ||
+        ((blk != nullptr || inject != nullptr) && inj == nullptr) || ne != kHcEmbd || hc != kHcStreams) {
         return false;
     }
-    const dim3 grid((unsigned) hc, (unsigned) tokens);
-    hc_project_kernel<<<grid, kBlock, kBlock * sizeof(float), stream>>>(
-        w, x, out, (long long) hc_dim, (long long) hc, 1.0f / (float) hc);
+    hc_pre_kernel<<<(unsigned) tokens, kHcThreads, 0, stream>>>(x, blk, gamma, inject, inj, xn,
+                                                                reinterpret_cast<__half *>(xn_f16), eps);
     return hipGetLastError() == hipSuccess;
 }
 

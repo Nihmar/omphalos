@@ -10,6 +10,7 @@
 
 #include "kernels/dequant.hh"
 #include "kernels/elementwise.hh"
+#include "kernels/gemv.hh"
 #include "kernels/qsa.hh"
 
 #include <hip/hip_fp16.h>
@@ -34,31 +35,49 @@ bool Runner::hc_mix(const float * gamma, const Mat & down, const Mat & up, const
     const int64_t lr = h_.hc_low_rank;
     const int64_t hcd = hc * ne;
     auto * xn = static_cast<float *>(xn_);
+    const bool tiles = use_gemv_ && down.gemv != nullptr && up.gemv != nullptr && !down.gemv->gguf &&
+                       !up.gemv->gguf && !env_.skip_gemv && env_.skip_gemv_type < 0;
     for (int64_t t0 = 0; t0 < T; t0 += kHcRows) {
         const int64_t n = std::min(kHcRows, T - t0);
         __half * y = static_cast<__half *>(h16_) + t0 * ne;  // holds lo (lr <= ne) until the mean
-        // xn[t, s*ne + d] = rms_norm over d of x[t, s*ne + d] * gamma[s*ne + d]
-        // lo = silu(down @ xn / hc); gate = up @ lo; inject @ xn / hc
-        if (!omph::kernels::hc_norm(static_cast<const float *>(x_) + t0 * hcd, gamma, xn, hcx16_, n, ne, hc,
-                                    (float) h_.eps, nullptr) ||
-            !matmul(down, hcx16_, static_cast<float *>(hclo_), lr, hcd, n) ||
-            !omph::kernels::silu_f16(static_cast<const float *>(hclo_), y, n * lr, 1.0f / (float) hc, nullptr) ||
-            !matmul(up, y, static_cast<float *>(hcg_), hcd, lr, n) ||
-            (inject != nullptr &&
-             !omph::kernels::hc_project(inject, xn, static_cast<float *>(hcinj_) + t0 * hc, n, hcd, hc, nullptr)) ||
-            !omph::kernels::hc_gated_mean(xn, static_cast<const float *>(hcg_), y,
-                                          static_cast<__half *>(h16lo_) + t0 * ne, n, ne, hc, nullptr)) {
+        const float * blk = hc_blk_ != nullptr ? hc_blk_ + t0 * ne : nullptr;
+        auto * lo = static_cast<__half *>(h16lo_) + t0 * ne;
+        // x += the pending block; xn[t, s*ne + d] = rms_norm over d of x[t, s*ne + d] * gamma[s*ne + d];
+        // inj = inject @ xn / hc
+        if (!omph::kernels::hc_pre(static_cast<float *>(x_) + t0 * hcd, blk, gamma, inject,
+                                   static_cast<float *>(hcinj_) + t0 * hc, xn, hcx16_, n, ne, hc, (float) h_.eps,
+                                   nullptr)) {
+            return fail("hyper-connection norm failed");
+        }
+        // lo = silu(down @ xn / hc); gate = up @ lo; the mean over the streams of xn * sigmoid(gate)
+        bool ok = tiles && (n == 1 || gemv_path(n));
+        for (int64_t t = 0; ok && t < n; t += 16) {
+            ok = omph::kernels::gemv_hc(down.gemv->type, down.dev, up.gemv->type, up.dev,
+                                        static_cast<const __half *>(hcx16_) + t * hcd, xn + t * hcd, hclo_, y + t * ne,
+                                        lo + t * ne, ne, hc, lr, (int) std::min<int64_t>(16, n - t), nullptr);
+        }
+        if (!ok && (!matmul(down, hcx16_, static_cast<float *>(hclo_), lr, hcd, n) ||
+                    !omph::kernels::silu_f16(static_cast<const float *>(hclo_), y, n * lr, 1.0f / (float) hc,
+                                             nullptr) ||
+                    !matmul(up, y, static_cast<float *>(hcg_), hcd, lr, n) ||
+                    !omph::kernels::hc_gated_mean(xn, static_cast<const float *>(hcg_), y, lo, n, ne, hc,
+                                                  nullptr))) {
             return fail("hyper-connection mix failed");
         }
     }
+    hc_blk_ = nullptr;
     return true;
 }
 
-bool Runner::hc_combine(const int64_t T, const float * blk, const float * inj) {
-    if (!omph::kernels::hc_combine(static_cast<float *>(x_), blk, inj, T, h_.n_embd, h_.hc,
-                                   nullptr)) {
+// The sub-layer's output blk waits for the next mix, which adds it to the
+// streams in the launch of its norm (#578); whoever reads x_ first flushes.
+bool Runner::hc_flush(const int64_t T) {
+    if (hc_blk_ != nullptr &&
+        !omph::kernels::hc_combine(static_cast<float *>(x_), hc_blk_, static_cast<const float *>(hcinj_), T,
+                                   h_.n_embd, h_.hc, nullptr)) {
         return fail("hyper-connection combine failed");
     }
+    hc_blk_ = nullptr;
     return true;
 }
 
@@ -196,9 +215,9 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
     }
     // key and the residual are both normed per stream, then dotted
     if (!omph::kernels::hc_norm(x, L.ple_norm_query,
-                                static_cast<float *>(hcg_), nullptr, T, ne, hc, (float) h_.eps, nullptr) ||
+                                static_cast<float *>(hcg_), T, ne, hc, (float) h_.eps, nullptr) ||
         !omph::kernels::hc_norm(static_cast<const float *>(xn_), L.ple_norm_key,
-                                static_cast<float *>(xn_), nullptr, T, ne, hc, (float) h_.eps, nullptr) ||
+                                static_cast<float *>(xn_), T, ne, hc, (float) h_.eps, nullptr) ||
         !omph::kernels::hc_dot(static_cast<const float *>(xn_), static_cast<const float *>(hcg_),
                                static_cast<float *>(hcinj_), T, ne, hc,
                                1.0f / std::sqrt((float) ne), nullptr) ||
@@ -211,7 +230,7 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
                                            static_cast<const float *>(hcinj_),
                                            static_cast<float *>(hcg_), T, ne, hc, nullptr) ||
         !omph::kernels::hc_norm(static_cast<const float *>(hcg_), L.ple_norm_conv,
-                                pad + hist * channels, nullptr, T, ne, hc, (float) h_.eps,
+                                pad + hist * channels, T, ne, hc, (float) h_.eps,
                                 nullptr)) {
         return fail("per-layer embedding norm failed");
     }

@@ -1053,6 +1053,116 @@ bool launch_tiles(const void * packed, const void * x_f16, float * y, const int6
     return hipGetLastError() == hipSuccess;
 }
 
+// Qwen4's hyper-connection gate (#578), a decode step's or a verification's
+// (nt <= 16 B columns; each token's result does not depend on the others).
+// down: lo = silu(W xn / hc) in f16, one 16-row tile per workgroup, its k split
+// over the 8 waves.
+template <class TD>
+__global__ __launch_bounds__(256, 8) void gemv_hc_down_kernel(const uint8_t * __restrict__ wt,
+                                                              const __half * __restrict__ x,
+                                                              __half * __restrict__ y, const long long rows,
+                                                              const long long blocks, const int nt,
+                                                              const float scale) {
+    __shared__ __attribute__((aligned(16))) uint8_t lds[TD::kLds + 8704];
+    float (*red)[16][17] = reinterpret_cast<float (*)[16][17]>(lds + TD::kLds);
+    const int tid = (int) threadIdx.x;
+    TD::init(lds);
+    __syncthreads();
+    const int lane = tid & 31;
+    const int wv = tid >> 5;
+    const int h = lane >> 4;
+    const int t = lane & 15;
+    const long long tile = blockIdx.x;
+    const long long per = (blocks + 7) / 8;
+    const long long b1 = (wv + 1) * per < blocks ? (wv + 1) * per : blocks;
+    tile_f8 acc = {};
+    for (long long b = wv * per; b < b1; ++b) {
+        const typename TD::Blk kb = TD::load(wt + (tile * blocks + b) * TD::kBytes, lane);
+#pragma unroll
+        for (int sb = 0; sb < 8; ++sb) {
+#pragma unroll
+            for (int gl = 0; gl < 2; ++gl) {
+                const tile_h8 a = TD::frag(lds, kb, sb, gl, h);
+                tile_h8 bv = {};
+                if (t < nt) {
+                    bv = *reinterpret_cast<const tile_h8 *>(x + (t * blocks + b) * 256 + sb * 32 + h * 16 + gl * 8);
+                }
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, bv, acc);
+            }
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        red[wv][h * 8 + v][t] = acc[v];
+    }
+    __syncthreads();
+    const int m = tid & 15;
+    const int tt = tid >> 4;
+    if (tt < nt) {
+        float sum = red[0][m][tt];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            sum += red[i][m][tt];
+        }
+        const float v = sum * scale;
+        y[tt * rows + tile * 16 + m] = __float2half(v / (1.0f + expf(-v)));
+    }
+}
+
+// up + hc_gated_mean: the 256-wide lo is one block per tile, so a wave takes a
+// whole tile; a workgroup holds the same 32 dims of the 4 streams and writes
+// their mean, y + y_lo.
+template <class TD>
+__global__ __launch_bounds__(256, 8) void gemv_hc_up_kernel(const uint8_t * __restrict__ wt,
+                                                            const __half * __restrict__ lo,
+                                                            const float * __restrict__ xn, __half * __restrict__ y,
+                                                            __half * __restrict__ y_lo, const long long ne,
+                                                            const int nt) {
+    __shared__ __attribute__((aligned(16))) uint8_t lds[TD::kLds + 8704];
+    float (*red)[16][17] = reinterpret_cast<float (*)[16][17]>(lds + TD::kLds);
+    const int tid = (int) threadIdx.x;
+    TD::init(lds);
+    __syncthreads();
+    const int lane = tid & 31;
+    const int wv = tid >> 5;  // stream wv / 2, tile wv % 2 of the workgroup's two
+    const int h = lane >> 4;
+    const int t = lane & 15;
+    const long long tile = (wv >> 1) * (ne / 16) + 2 * (long long) blockIdx.x + (wv & 1);
+    tile_f8 acc = {};
+    const typename TD::Blk kb = TD::load(wt + tile * TD::kBytes, lane);
+#pragma unroll
+    for (int sb = 0; sb < 8; ++sb) {
+#pragma unroll
+        for (int gl = 0; gl < 2; ++gl) {
+            const tile_h8 a = TD::frag(lds, kb, sb, gl, h);
+            tile_h8 bv = {};
+            if (t < nt) {
+                bv = *reinterpret_cast<const tile_h8 *>(lo + t * 256 + sb * 32 + h * 16 + gl * 8);
+            }
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, bv, acc);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        red[wv][h * 8 + v][t] = acc[v];
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 32 * nt; idx += blockDim.x) {
+        const int m = idx & 31;
+        const long long tt = idx >> 5;
+        const long long d = 32 * (long long) blockIdx.x + m;
+        float s = 0.0f;
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            s += xn[(tt * 4 + st) * ne + d] / (1.0f + expf(-red[2 * st + (m >> 4)][m & 15][tt]));
+        }
+        const float v = s / 4.0f;
+        const __half hv = __float2half(v);
+        y[tt * ne + d] = hv;
+        y_lo[tt * ne + d] = __float2half(v - __half2float(hv));
+    }
+}
+
 // 1..16 tokens in one launch (a compile-time NT per count)
 template <class TD>
 bool launch_tiles_n(const int nt, const void * packed, const void * x_f16, float * y, const int64_t rows,
@@ -2693,6 +2803,21 @@ bool gemv_multi(const uint32_t type, const void * packed, const void * x_f16, fl
             return launch_iq1m_ntg<4>(packed, x_f16, y, rows, k, stream);
         default: return false;
     }
+}
+
+bool gemv_hc(const uint32_t down_type, const void * down, const uint32_t up_type, const void * up, const void * x_f16,
+             const float * xn, void * lo_f16, void * y_f16, void * y_lo_f16, const int64_t ne, const int64_t hc,
+             const int64_t lr, const int nt, hipStream_t stream) {
+    if (down_type != 8 || up_type != 8 || hc != 4 || lr != 256 || ne % 256 != 0 || nt < 1 || nt > kTileMaxTokens) {
+        return false;
+    }
+    gemv_hc_down_kernel<qd::TileQ8><<<(unsigned) (lr / 16), 256, 0, stream>>>(
+        static_cast<const uint8_t *>(down), static_cast<const __half *>(x_f16), static_cast<__half *>(lo_f16), lr,
+        hc * ne / 256, nt, 1.0f / (float) hc);
+    gemv_hc_up_kernel<qd::TileQ8><<<(unsigned) (ne / 32), 256, 0, stream>>>(
+        static_cast<const uint8_t *>(up), static_cast<const __half *>(lo_f16), xn, static_cast<__half *>(y_f16),
+        static_cast<__half *>(y_lo_f16), ne, nt);
+    return hipGetLastError() == hipSuccess;
 }
 
 bool gemv_tokens(const uint32_t type, const void * packed, const void * x_f16, float * y, const int64_t rows,

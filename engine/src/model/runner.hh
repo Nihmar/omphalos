@@ -333,8 +333,10 @@ private:
     // @ xn / hc); gate = up @ lo; h16_ + h16lo_ = mean over the streams of
     // xn * sigmoid(gate); hcinj_ = inject @ xn / hc.
     bool hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject, int64_t T);
-    // res[t, s*ne + d] += blk[t*ne + d] * 2 * sigmoid(inj[t*hc + s]).
-    bool hc_combine(const int64_t T, const float * blk, const float * inj);
+    // x_[t, s*ne + d] += hc_blk_[t*ne + d] * 2 * sigmoid(hcinj_[t*hc + s]).
+    // Lazy: hc_mix or hc_flush does it.
+    const float * hc_blk_ = nullptr;
+    bool hc_flush(int64_t T);
     // The per-layer embedding of layer il: res_hc += gated + conv(gated).
     bool ple_layer(const LayerWeights & L, int64_t T, int64_t pos0, const int32_t * toks, int64_t at);
     // The PLE table's rows for this forward, dequantized into ple_emb (T x

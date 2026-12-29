@@ -666,6 +666,7 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
     }
     if (h_.qwen4()) {
         // the embedding becomes hc identical residual streams (#573)
+        hc_blk_ = nullptr;
         if (!omph::kernels::hc_broadcast(static_cast<const float *>(cur_),
                                          static_cast<float *>(x_), T, ne, h_.hc, nullptr)) {
             return fail("hyper-connection init failed");
@@ -679,6 +680,9 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
         }
         for (int64_t il = 0; il < h_.n_layer; ++il) {
             const LayerWeights & L = layers_[(size_t) il];
+            if (h_.is_ple(il) && !hc_flush(T)) {
+                return false;
+            }
             for (int64_t t0 = 0; h_.is_ple(il) && t0 < T; t0 += kHcRows) {
                 if (!ple_layer(L, std::min(kHcRows, T - t0), start_pos + t0, toks.data() + t0, t0)) {
                     return false;
@@ -704,9 +708,7 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
                 if (!attn_layer(il, L, T, start_pos)) return false;
             }
             timer_block_.stop(t_block_);
-            if (!hc_combine(T, static_cast<const float *>(blk_), static_cast<const float *>(hcinj_))) {
-                return false;
-            }
+            hc_blk_ = static_cast<const float *>(blk_);
             if (env_.skip_ffn) {
                 continue;
             }
@@ -716,10 +718,11 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
             if (!moe_ffn(L, T)) {
                 return fail("moe ffn failed");
             }
-            if (!hc_combine(T, static_cast<const float *>(cur_), static_cast<const float *>(hcinj_))) {
-                return false;
-            }
+            hc_blk_ = static_cast<const float *>(cur_);
             if (!trace_dir.empty()) {
+                if (!hc_flush(T)) {
+                    return false;
+                }
                 std::vector<float> host((size_t) T * h_.hc * ne);
                 (void) hipMemcpy(host.data(), x_, host.size() * 4, hipMemcpyDeviceToHost);
                 write_f32(trace_dir + "/l_out-" + std::to_string(il) + ".f32", host);
@@ -736,6 +739,9 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
         }
         // MTP (#573): the trunk's final hyper-connection residual is the h the
         // block pairs with the next tokens.
+        if (mtp_ && !hc_flush(T)) {
+            return false;
+        }
         if (mtp_ && hipMemcpy(static_cast<float *>(mtp_h_) + h_.hc * ne, x_, (size_t) T * h_.hc * ne * 4,
                               hipMemcpyDeviceToDevice) != hipSuccess) {
             return fail("mtp h failed");
