@@ -592,7 +592,9 @@ private:
     void * qsa_pool_ = nullptr;      // qsa_layers_ x qsa_blocks_ x 128 f32
     void * qsa_raw_ = nullptr;       // (3 + T) x 128 f32: history + this call
     void * qsa_q_ = nullptr;         // T x 4 x 128 f32: indexer queries
-    void * qsa_scores_ = nullptr;    // T x qsa_blocks_ f32
+    static constexpr int64_t kQsaGroup = 128;  // tokens scored per launch (#578)
+    void * qsa_union_ = nullptr;     // ceil(T / 16) x qsa_stride_ u64: attention scratch (#578)
+    void * qsa_scores_ = nullptr;    // min(T, kQsaGroup) x qsa_blocks_ f32
     void * qsa_mask_ = nullptr;      // T x qsa_stride_ u64
     int64_t qsa_raw_pos0_ = 0;       // position of qsa_raw_'s first row
     int64_t qsa_hist_ = 0;           // its rows before this call's keys

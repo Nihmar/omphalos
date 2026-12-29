@@ -403,15 +403,18 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
                                       (float) h_.eps, h_.n_rot, (float) h_.freq_base, pos0, nullptr)) {
         return fail("QSA: query norm failed");
     }
-    if (!omph::kernels::qsa_scores(static_cast<const float *>(qsa_q_), pooled,
-                                   static_cast<float *>(qsa_scores_), T, qsa_blocks_, pos0, kpool,
-                                   heads, 1.0f / std::sqrt((float) dim), nullptr)) {
-        return fail("QSA: scores failed");
-    }
-    if (!omph::kernels::qsa_topk_mask(static_cast<const float *>(qsa_scores_),
-                                      static_cast<uint64_t *>(qsa_mask_), T, qsa_blocks_, qsa_stride_,
-                                      h_.indexer_top_k / kpool, pos0, kpool, nullptr)) {
-        return fail("QSA: top-k mask failed");
+    // kQsaGroup tokens at a time: the scores are one float per block and token,
+    // 415 MB for a 2048-token chunk at 200k (#578)
+    for (int64_t t0 = 0; t0 < T; t0 += kQsaGroup) {
+        const int64_t n = std::min(kQsaGroup, T - t0);
+        if (!omph::kernels::qsa_scores(static_cast<const float *>(qsa_q_) + t0 * heads * dim, pooled,
+                                       static_cast<float *>(qsa_scores_), n, qsa_blocks_, pos0 + t0, kpool,
+                                       heads, 1.0f / std::sqrt((float) dim), nullptr) ||
+            !omph::kernels::qsa_topk_mask(static_cast<const float *>(qsa_scores_),
+                                          static_cast<uint64_t *>(qsa_mask_) + t0 * qsa_stride_, n, qsa_blocks_,
+                                          qsa_stride_, h_.indexer_top_k / kpool, pos0 + t0, kpool, nullptr)) {
+            return fail("QSA: selection failed");
+        }
     }
     qsa_cur_ = static_cast<const uint64_t *>(qsa_mask_);
     qsa_cur_stride_ = qsa_stride_;

@@ -88,135 +88,211 @@ __global__ __launch_bounds__(kQsaDim) void qsa_pool_kernel(const float * __restr
     pooled[b * kQsaDim + d] = qs_norm_rope(x, w, buf, red, eps, n_rot, freq_base, first);
 }
 
-// One workgroup per (block, token): every thread one dimension per head.
-__global__ __launch_bounds__(kQsaDim) void qsa_scores_kernel(
+// One thread per block (#578): its pooled key in registers, the queries read
+// once per wave (a uniform address: scalar loads) and applied to its 32 blocks.
+// It was one 128-thread workgroup per (block, token), ~10^8 of them per layer
+// and chunk at 200k. The sums keep that kernel's order bit for bit: a tree over
+// each 32 dimensions, the four partials in order, then the rectified heads.
+constexpr int kScoreTokens = 32;  // query tokens per workgroup
+
+__global__ __launch_bounds__(256) void qsa_scores_kernel(
     const float * __restrict__ q, const float * __restrict__ pooled, float * __restrict__ scores,
     const long long tokens, const long long stride, const long long pos0, const long long kpool,
     const long long heads, const float scale) {
-    __shared__ float red[kQsaDim / 32];
-    const long long b = blockIdx.x;
-    const long long t = blockIdx.y;
-    const long long p = pos0 + t;
-    const long long n_complete = (p + 1) / kpool;
-    if (b >= n_complete) {
-        return;
+    const long long b = (long long) blockIdx.x * 256 + threadIdx.x;
+    const long long t0 = (long long) blockIdx.y * kScoreTokens;
+    const long long t1 = t0 + kScoreTokens < tokens ? t0 + kScoreTokens : tokens;
+    float k[kQsaDim];
+    if (b < (pos0 + t1) / kpool) {
+        const float4 * kr = reinterpret_cast<const float4 *>(pooled + b * kQsaDim);
+#pragma unroll
+        for (int i = 0; i < kQsaDim / 4; ++i) {
+            const float4 v = kr[i];
+            k[4 * i] = v.x;
+            k[4 * i + 1] = v.y;
+            k[4 * i + 2] = v.z;
+            k[4 * i + 3] = v.w;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < kQsaDim; ++i) {
+            k[i] = 0.0f;
+        }
     }
-    const int d = (int) threadIdx.x;
-    const float k = pooled[b * kQsaDim + d];
-    float s = 0.0f;
-    for (long long h = 0; h < heads; ++h) {
-        const float qv = q[(t * heads + h) * kQsaDim + d];
-        const float qk = qv * k;
-        // the rectified head score, reduced over the dimensions
-        s += fmaxf(qs_block_sum(qk, red), 0.0f);
-    }
-    if (d == 0) {
-        scores[t * stride + b] = s * scale;
-    }
-}
-
-__device__ inline uint32_t qs_key(const float f) {
-    const uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-
-__device__ inline float qs_unkey(const uint32_t k) {
-    const uint32_t u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
-    return __uint_as_float(u);
-}
-
-// One workgroup per token: the threshold of the k-th largest score, then its
-// bits. `n` complete blocks, `stride` score row, `mask_stride` mask words.
-__global__ __launch_bounds__(256) void qsa_topk_mask_kernel(
-    const float * __restrict__ scores, uint64_t * __restrict__ mask, const long long tokens,
-    const long long score_stride, const long long mask_stride, const long long top_k,
-    const long long pos0, const long long kpool) {
-    const long long t = blockIdx.x;
-    const long long p = pos0 + t;
-    const long long n = (p + 1) / kpool;
-    uint64_t * row = mask + t * mask_stride;
-    for (long long i = (long long) threadIdx.x; i < mask_stride; i += blockDim.x) {
-        row[i] = 0;
-    }
-    __syncthreads();
-    const float * sc = scores + t * score_stride;
-    const long long k = n < top_k ? n : top_k;
-    if (k > 0) {
-        if (n <= top_k) {
-            for (long long b = (long long) threadIdx.x; b < n; b += blockDim.x) {
-                atomicOr(reinterpret_cast<unsigned long long *>(&row[b >> 6]), 1ull << (b & 63));
-            }
-        } else {
-            // the k-th largest key by binary search over the monotonic mapping
-            uint32_t lo = 0;
-            uint32_t hi = 0xFFFFFFFFu;
-            while (lo < hi) {
-                const uint32_t mid = (uint32_t) (((uint64_t) lo + hi + 1) / 2);
-                long long cnt = 0;
-                for (long long b = (long long) threadIdx.x; b < n; b += blockDim.x) {
-                    cnt += qs_key(sc[b]) >= mid ? 1 : 0;
+    for (long long t = t0; t < t1; ++t) {
+        float s = 0.0f;
+        for (long long h = 0; h < heads; ++h) {
+            const float * qr = q + (t * heads + h) * kQsaDim;
+            float dot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kQsaDim / 32; ++w) {
+                float v[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const int d = w * 32 + i;
+                    v[i] = fmaf(qr[d], k[d], qr[d + 16] * k[d + 16]);
                 }
-                __shared__ long long scnt;
-                if (threadIdx.x == 0) scnt = 0;
-                __syncthreads();
-                atomicAdd(reinterpret_cast<unsigned long long *>(&scnt), (unsigned long long) cnt);
-                __syncthreads();
-                const bool enough = scnt >= k;
-                if (threadIdx.x == 0) scnt = enough ? 1 : 0;
-                __syncthreads();
-                if (scnt) lo = mid; else hi = mid - 1;
-                __syncthreads();
-            }
-            const float thr = qs_unkey(lo);
-            // scores strictly above the threshold, in parallel
-            long long above = 0;
-            for (long long b = (long long) threadIdx.x; b < n; b += blockDim.x) {
-                if (sc[b] > thr) {
-                    atomicOr(reinterpret_cast<unsigned long long *>(&row[b >> 6]), 1ull << (b & 63));
-                    ++above;
-                }
-            }
-            __shared__ long long sabove;
-            if (threadIdx.x == 0) sabove = 0;
-            __syncthreads();
-            atomicAdd(reinterpret_cast<unsigned long long *>(&sabove), (unsigned long long) above);
-            __syncthreads();
-            long long need = k - sabove;
-            if (need > 0) {
-                // ties at the threshold, lowest block indices first
-                const long long chunk = (n + blockDim.x - 1) / blockDim.x;
-                const long long begin = (long long) threadIdx.x * chunk;
-                const long long end = begin + chunk < n ? begin + chunk : n;
-                __shared__ long long sprefix[256];
-                long long ties = 0;
-                for (long long b = begin; b < end; ++b) {
-                    ties += sc[b] == thr ? 1 : 0;
-                }
-                sprefix[threadIdx.x] = ties;
-                __syncthreads();
-                long long before = 0;
-                for (int i = 0; i < (int) threadIdx.x; ++i) before += sprefix[i];
-                long long take = need - before;
-                if (take > 0) {
-                    for (long long b = begin; b < end && take > 0; ++b) {
-                        if (sc[b] == thr) {
-                            atomicOr(reinterpret_cast<unsigned long long *>(&row[b >> 6]),
-                                     1ull << (b & 63));
-                            --take;
-                        }
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+#pragma unroll
+                    for (int i = 0; i < off; ++i) {
+                        v[i] += v[i + off];
                     }
                 }
+                dot += v[0];
+            }
+            s += fmaxf(dot, 0.0f);
+        }
+        if (b < (pos0 + t + 1) / kpool) {
+            scores[t * stride + b] = s * scale;
+        }
+    }
+}
+
+// Block-wide sum over the 256 threads, through `red` (8 words).
+__device__ inline int qs_count(int v, int * red) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor(v, off);
+    }
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    int t = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) t += red[i];
+    __syncthreads();
+    return t;
+}
+
+// One workgroup per token: the k-th largest score by a radix select on its bits
+// (four 8-bit digits, a histogram each), then the row's mask words, 64 blocks
+// per thread and word. Scores are rectified sums (>= +0), so their bit patterns
+// order as the values do. `n` complete blocks; a tie at the threshold keeps the
+// lowest blocks.
+__global__ __launch_bounds__(256) void qsa_topk_mask_kernel(
+    const float * __restrict__ scores, uint64_t * __restrict__ mask, const long long score_stride,
+    const long long mask_stride, const long long top_k, const long long pos0, const long long kpool) {
+    __shared__ int hist[256];
+    __shared__ int red[8];
+    const int tid = (int) threadIdx.x;
+    const long long t = blockIdx.x;
+    const long long p = pos0 + t;
+    const int n = (int) ((p + 1) / kpool);
+    const uint32_t * sc = reinterpret_cast<const uint32_t *>(scores + t * score_stride);
+    uint64_t * row = mask + t * mask_stride;
+    // the tail: the incomplete block containing this token (none at a block end)
+    const long long tail = ((p + 1) % kpool) != 0 ? p / kpool : -1;
+
+    uint32_t thr = 0;   // the threshold's bits
+    int need = 0;       // how many of the scores equal to it are kept, lowest block first
+    int ties = 0;       // how many there are
+    const bool all = n <= top_k;
+    if (!all) {
+        need = (int) top_k;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            hist[tid] = 0;
+            __syncthreads();
+            const uint32_t prefix = shift == 24 ? 0u : thr >> (shift + 8);
+            // 4 scores per load, two loads in flight per thread
+            for (int b = tid * 4; b < n; b += 2048) {
+                const uint4 v0 = *reinterpret_cast<const uint4 *>(sc + b);
+                const bool two = b + 1024 < n;
+                const uint4 v1 = two ? *reinterpret_cast<const uint4 *>(sc + b + 1024) : v0;
+                const uint32_t v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int at = b + (i & 3) + (i >= 4 ? 1024 : 0);
+                    const bool in = at < n && (shift == 24 || (v[i] >> (shift + 8)) == prefix);
+                    if (in) {
+                        atomicAdd(&hist[(v[i] >> shift) & 0xFF], 1);
+                    }
+                }
+            }
+            __syncthreads();
+            // hist[d] = how many scores have a digit >= d
+            const int own = hist[tid];
+            for (int off = 1; off < 256; off <<= 1) {
+                const int add = tid + off < 256 ? hist[tid + off] : 0;
                 __syncthreads();
+                hist[tid] += add;
+                __syncthreads();
+            }
+            // the digit of the need-th largest: the largest d with hist[d] >= need
+            const bool mine = hist[tid] >= need && hist[tid] - own < need;
+            const int digit = qs_count(mine ? tid : 0, red);
+            const int above = qs_count(mine ? hist[tid] - own : 0, red);
+            ties = qs_count(mine ? own : 0, red);
+            thr |= (uint32_t) digit << shift;
+            need -= above;
+        }
+    }
+    // the words: every block above the threshold, and the ties when all are kept
+    const bool eq = need == ties;
+    for (int w = tid; w < mask_stride; w += 256) {
+        uint64_t bits = 0;
+        const int left = n - w * 64;
+        if (all) {
+            bits = left >= 64 ? ~0ull : left > 0 ? (1ull << left) - 1 : 0ull;
+        } else if (left > 0) {
+#pragma unroll 4
+            for (int i = 0; i < 64; i += 4) {
+                const uint4 v = i < left ? *reinterpret_cast<const uint4 *>(sc + w * 64 + i) : uint4{0, 0, 0, 0};
+                const uint32_t x[4] = {v.x, v.y, v.z, v.w};
+                uint32_t nib = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const bool keep = i + j < left && (x[j] > thr || (eq && x[j] == thr));
+                    nib |= (keep ? 1u : 0u) << j;
+                }
+                bits |= (uint64_t) nib << i;
+            }
+        }
+        if (tail >= 0 && (tail >> 6) == w) {
+            bits |= 1ull << (tail & 63);
+        }
+        row[w] = bits;
+    }
+    if (!all && !eq) {
+        // some of the ties: contiguous shares, a thread takes what the shares
+        // before its own leave
+        __syncthreads();
+        const int chunk = (n + 255) / 256;
+        const int begin = tid * chunk;
+        const int end = begin + chunk < n ? begin + chunk : n;
+        int c = 0;
+        for (int b = begin; b < end; ++b) {
+            c += sc[b] == thr ? 1 : 0;
+        }
+        hist[tid] = c;
+        __syncthreads();
+        int before = 0;
+        for (int i = 0; i < tid; ++i) before += hist[i];
+        int take = need - before;
+        for (int b = begin; b < end && take > 0; ++b) {
+            if (sc[b] == thr) {
+                atomicOr(reinterpret_cast<unsigned long long *>(&row[b >> 6]), 1ull << (b & 63));
+                --take;
             }
         }
     }
-    // the tail: the incomplete block containing this token (none at a block end)
-    if (((p + 1) % kpool) != 0) {
-        const long long b = p / kpool;
-        if (threadIdx.x == 0) {
-            atomicOr(reinterpret_cast<unsigned long long *>(&row[b >> 6]), 1ull << (b & 63));
-        }
+}
+
+// out[g] = the OR of the mask rows of tokens [g * group, (g + 1) * group)
+__global__ __launch_bounds__(256) void qsa_union_kernel(const uint64_t * __restrict__ mask,
+                                                        uint64_t * __restrict__ out,
+                                                        const long long tokens, const long long stride,
+                                                        const long long words, const int group) {
+    const long long w = (long long) blockIdx.x * 256 + threadIdx.x;
+    const long long g = blockIdx.y;
+    if (w >= words) {
+        return;
     }
+    const long long t1 = (g + 1) * group < tokens ? (g + 1) * group : tokens;
+    uint64_t bits = 0;
+    for (long long t = g * group; t < t1; ++t) {
+        bits |= mask[t * stride + w];
+    }
+    out[g * stride + w] = bits;
 }
 
 } // namespace
@@ -260,8 +336,8 @@ bool qsa_scores(const float * q, const float * pooled, float * scores, const int
     if (blocks <= 0) {
         return true;
     }
-    const dim3 grid((unsigned) blocks, (unsigned) tokens);
-    qsa_scores_kernel<<<grid, kQsaDim, 0, stream>>>(q, pooled, scores, (long long) tokens,
+    const dim3 grid((unsigned) ((blocks + 255) / 256), (unsigned) ((tokens + kScoreTokens - 1) / kScoreTokens));
+    qsa_scores_kernel<<<grid, 256, 0, stream>>>(q, pooled, scores, (long long) tokens,
                                                     (long long) stride, (long long) pos0,
                                                     (long long) kpool, (long long) heads, scale);
     return hipGetLastError() == hipSuccess;
@@ -275,8 +351,19 @@ bool qsa_topk_mask(const float * scores, uint64_t * mask, const int64_t tokens,
         return false;
     }
     qsa_topk_mask_kernel<<<(unsigned) tokens, 256, 0, stream>>>(
-        scores, mask, (long long) tokens, (long long) score_stride, (long long) mask_stride,
-        (long long) top_k, (long long) pos0, (long long) kpool);
+        scores, mask, (long long) score_stride, (long long) mask_stride, (long long) top_k,
+        (long long) pos0, (long long) kpool);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool qsa_union(const uint64_t * mask, uint64_t * out, const int64_t tokens, const int64_t stride,
+               const int64_t words, const int64_t group, hipStream_t stream) {
+    if (mask == nullptr || out == nullptr || tokens <= 0 || group <= 0 || words <= 0 || words > stride) {
+        return false;
+    }
+    const dim3 grid((unsigned) ((words + 255) / 256), (unsigned) ((tokens + group - 1) / group));
+    qsa_union_kernel<<<grid, 256, 0, stream>>>(mask, out, (long long) tokens, (long long) stride,
+                                               (long long) words, (int) group);
     return hipGetLastError() == hipSuccess;
 }
 

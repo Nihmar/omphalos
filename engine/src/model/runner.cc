@@ -178,8 +178,9 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     }
                     const int64_t blocks = (kvcap + 3) / 4 + 1;
                     const int64_t words = (blocks + 63) / 64;
-                    ctx_bytes += n_qsa * blocks * 128 * 4 + (T + 3) * 128 * 4 +
-                                 T * h_.indexer_n_head * 128 * 4 + T * blocks * 4 + T * words * 8;
+                    ctx_bytes += n_qsa * blocks * 128 * 4 + n_qsa * (T + 3) * 128 * 4 +
+                                 T * h_.indexer_n_head * 128 * 4 + std::min(T, kQsaGroup) * blocks * 4 +
+                                 (T + (T + 15) / 16) * words * 8;
                 }
                 }
                 // The chunk-sized allocations past a 512 chunk, which the margin
@@ -538,7 +539,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         // the incomplete block's raw keys, and this call's queries, scores and
         // selection masks. The pooled keys are the cache; the rest is scratch.
         qsa_enabled_ = true;
-        qsa_blocks_ = (max_seq_ + 3) / 4 + 1;
+        qsa_blocks_ = ((max_seq_ + 3) / 4 + 1 + 3) / 4 * 4;  // score rows are read 4 at a time
         qsa_stride_ = (qsa_blocks_ + 63) / 64;
         qsa_slot_.assign((size_t) h_.n_layer, -1);
         for (int64_t il = 0; il < h_.n_layer; ++il) {
@@ -553,8 +554,9 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         // its own history rows, which differ per layer (#573)
         alloc(&qsa_raw_, (size_t) qsa_layers_ * (T + 3) * 128 * 4);
         alloc(&qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
-        alloc(&qsa_scores_, (size_t) T * qsa_blocks_ * 4);
+        alloc(&qsa_scores_, (size_t) std::min(T, kQsaGroup) * qsa_blocks_ * 4);
         alloc(&qsa_mask_, (size_t) T * qsa_stride_ * 8);
+        alloc(&qsa_union_, (size_t) ((T + 15) / 16) * qsa_stride_ * 8);
         alloc(&qsa_bak_, (size_t) qsa_layers_ * (3 + kQsaSpecRows) * 128 * 4);
     }
     int64_t n_kv = 0;
@@ -735,7 +737,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                        h_.compress_ratio[(size_t) h_.n_layer] > 1;
             if (mtp_qsa_) {
                 const int64_t kpool = h_.compress_ratio[(size_t) h_.n_layer];
-                mtp_qsa_blocks_ = (kvcap + kpool - 1) / kpool + 1;
+                mtp_qsa_blocks_ = ((kvcap + kpool - 1) / kpool + 1 + 3) / 4 * 4;
                 mtp_qsa_stride_ = (mtp_qsa_blocks_ + 63) / 64;
                 alloc(&mtp_qsa_pool_, (size_t) mtp_qsa_blocks_ * 128 * 4);
                 alloc(&mtp_qsa_raw_, (size_t) (T + 3) * 128 * 4);
