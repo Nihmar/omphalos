@@ -306,9 +306,10 @@ What a step costs:
 | decode, 512-token context | 11.8 | 85 t/s (plain: 15.9) |
 | decode, 12,429-token context | 13.7 | 73 t/s (plain: 17.5) |
 | decode, 32,768-token context | 13.1-13.8 | 72-76 t/s |
-| decode, 128,000-token context | 16.0 | 63 t/s |
-| decode, 200,000-token context | 18.0 | 56 t/s |
+| decode, 128,000-token context | 16.0 | 63 t/s (plain: 20.4) |
+| decode, 200,000-token context | 18.0 | 56 t/s (plain: 20.7) |
 | decode, 250,000-token context | 18.6 | 54 t/s |
+| decode, 500,000-token context | 18.8 | 53 t/s (every draft accepted: a best case) |
 | a 512-token prefill | 0.39 s | 1301 t/s, warm file pages |
 
 Prefill of a fresh prompt, by chunk:
@@ -321,6 +322,7 @@ Prefill of a fresh prompt, by chunk:
 | 128,000 | | 1617 t/s |
 | 200,000 | | 1513 t/s |
 | 250,000 | | 1444 t/s |
+| 500,000 | | 1219 t/s |
 
 The bigger chunk costs activation VRAM - 7 experts per layer leave the card for
 host RAM at 32k - and wins on this model: +49 % prefill at 32k, for 0.8 ms/token
@@ -337,12 +339,15 @@ The card, the desktop included, greedy, one MTP draft per step
 | 202,752, `--chunk 2048` | 200,000 + 128 | 15,801 MiB | 15,840 MiB | 336 MiB | 1513 t/s (132 s) | 56 t/s |
 | the same, `OMPH_KV_K4=1` | 200,000 + 128 | 15,829 MiB | 15,874 MiB | 338 MiB | 1509 t/s (133 s) | 57 t/s |
 | 262,144, `--chunk 2048` | 250,000 + 64 | 15,845 MiB | 15,887 MiB | 338 MiB | 1444 t/s (173 s) | 54 t/s |
+| 524,288, `--chunk 2048` | 500,000 + 64 | 15,949 MiB | 15,999 MiB | 262 MiB | 1219 t/s (410 s) | 53 t/s |
 
 **202,752 tokens is the capacity the server is started with**: a 200,000-token
 prompt plus its answer fits with 464 MiB of VRAM to spare, and nothing is pushed
 to GTT (which does not move from its idle value). The whole 262,144
 runs too: a 250,000-token prompt was answered with 417 MiB of VRAM left, 5 % less
-prefill and 3 % less decode speed than the 200,000-token one.
+prefill and 3 % less decode speed than the 200,000-token one. So does 524,288
+(the file declares 1,048,576): the speed is measured there, the quality of the
+answers is not.
 A cold start reads the file back before it serves one token, which is 71 s here.
 
 ### Against llama.cpp
