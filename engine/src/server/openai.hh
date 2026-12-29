@@ -6,11 +6,13 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "text/chat.hh"
 #include "text/json.hh"
+#include "text/json_grammar.hh"
 
 namespace omph::server {
 
@@ -67,6 +69,7 @@ struct Job {
     double sse_ping_interval = 0.0;
     bool include_usage = false;   // stream_options.include_usage
     bool echo = false;            // /v1/completions: the prompt before the completion
+    std::shared_ptr<const text::JsonSchema> json;  // response_format: the answer's grammar (null: free text)
     std::vector<std::string> images;  // the image files' bytes, in prompt order (#160)
 };
 

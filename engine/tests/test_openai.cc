@@ -164,6 +164,48 @@ int main() {
     CHECK(!j.chat && j.prompt_ids == std::vector<int32_t>({1, 2, 3}) && j.echo, "completions: token ids");
     CHECK(rejects(R"({"prompt":["a","b"]})", false), "completions: a batch of two");
 
+    // response_format: what is accepted, and that nothing is dropped in silence
+    const auto rf = [](const std::string & format, const std::string & more = "") {
+        return R"({"messages":[{"role":"user","content":"Hi"}],"response_format":)" + format + more + "}";
+    };
+    // the 400's message names what is refused
+    const auto names = [&](const std::string & body, const std::string & what) {
+        try {
+            (void) chat_job(body);
+        } catch (const omph::server::BadRequest & e) {
+            return e.param == "response_format" && e.message.find(what) != std::string::npos;
+        }
+        return false;
+    };
+    const std::string obj = R"({"type":"json_schema","json_schema":{"name":"t","strict":true,"schema":)"
+                            R"({"type":"object","properties":{"1":{"type":"string"}},"required":["1"],)"
+                            R"("additionalProperties":false}}})";
+    CHECK(chat_job(rf(R"({"type":"text"})")).json == nullptr && chat_job(rf("null")).json == nullptr, "free text");
+    CHECK(chat_job(rf(R"({"type":"json_object"})")).json != nullptr && chat_job(rf(obj)).json != nullptr, "JSON");
+    CHECK(chat_job(rf(obj)).thinking, "the constraint waits for </think>");
+    CHECK(!chat_job(rf(obj, R"(,"chat_template_kwargs":{"enable_thinking":false})")).thinking, "... or starts at once");
+    {
+        omph::server::Defaults sharp;
+        sharp.chat_template = omph::text::ChatTemplate::Sharp;
+        const Job j = omph::server::parse_request(Json::parse(rf(obj, R"(,"reasoning_effort":"none")")), true, sharp);
+        CHECK(!j.thinking, "a template that turned the reasoning off by itself");
+    }
+    CHECK(names(rf(R"("json_object")"), "object") && names(rf(R"({})"), "type") && names(rf(R"({"type":"xml"})"), "xml") &&
+              names(rf(R"({"type":"json_object","schema":{}})"), "schema") &&
+              names(rf(R"({"type":"json_schema"})"), "json_schema") &&
+              names(rf(R"({"type":"json_schema","json_schema":{"name":"t"}})"), "schema") &&
+              names(rf(R"({"type":"json_schema","json_schema":{"name":1,"schema":{}}})"), "name") &&
+              names(rf(R"({"type":"json_schema","json_schema":{"strict":"yes","schema":{}}})"), "strict") &&
+              names(rf(R"({"type":"json_schema","json_schema":{"schema":{"type":"string","pattern":"a"}}})"), "pattern"),
+          "a malformed response_format is named");
+    const std::string a_tool = R"(,"tools":[{"type":"function","function":{"name":"f"}}])";
+    CHECK(names(rf(obj, a_tool), "tools") && !rejects(rf(obj, a_tool + R"(,"tool_choice":"none")")) &&
+              !rejects(rf(R"({"type":"text"})", a_tool)),
+          "not with tools");
+    CHECK(rejects(R"({"prompt":"x","response_format":{"type":"json_object"}})", false) &&
+              !rejects(R"({"prompt":"x","response_format":{"type":"text"}})", false),
+          "completions: free text only");
+
     // output: thinking, then content, trimmed
     Out o;
     Job think = chat_job(R"({"messages":[{"role":"user","content":"Hi"}]})");
