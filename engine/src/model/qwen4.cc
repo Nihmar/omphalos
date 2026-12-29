@@ -293,7 +293,7 @@ bool Runner::mtp_qsa_forward(const LayerWeights & L, const int64_t T, const int6
     const int64_t end = pos0 + T;
     const int64_t b0 = mtp_qsa_raw_pos0_ / kpool;
     const int64_t b1 = end / kpool;
-    if (!omph::kernels::qsa_pool(raw, L.index_k_norm, static_cast<float *>(mtp_qsa_pool_), b0, b1,
+    if (!omph::kernels::qsa_pool(raw, L.index_k_norm, mtp_qsa_pool_, b0, b1,
                                  mtp_qsa_raw_pos0_, kpool, (float) h_.eps, h_.n_rot,
                                  (float) h_.freq_base, nullptr)) {
         return fail("MTP QSA: pooling failed");
@@ -318,7 +318,7 @@ bool Runner::mtp_qsa_forward(const LayerWeights & L, const int64_t T, const int6
                                       heads, (float) h_.eps, h_.n_rot, (float) h_.freq_base,
                                       pos0, nullptr) ||
         !omph::kernels::qsa_scores(static_cast<const float *>(mtp_qsa_q_),
-                                   static_cast<const float *>(mtp_qsa_pool_),
+                                   mtp_qsa_pool_,
                                    static_cast<float *>(mtp_qsa_scores_), T, mtp_qsa_blocks_, pos0,
                                    kpool, heads, 1.0f / std::sqrt((float) dim), nullptr) ||
         !omph::kernels::qsa_topk_mask(static_cast<const float *>(mtp_qsa_scores_),
@@ -388,8 +388,7 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
     const int64_t end = pos0 + T;
     const int64_t b0 = qsa_fwd_pos0_ / kpool;
     const int64_t b1 = end / kpool;
-    float * pooled = static_cast<float *>(qsa_pool_) +
-                     qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
+    void * pooled = static_cast<uint8_t *>(qsa_pool_) + qsa_slot_[(size_t) il] * qsa_blocks_ * dim * 2;
     if (b1 < b0 || b0 < 0 || qsa_fwd_pos0_ < 0) {
         return fail("QSA: the indexer state is ahead of the forward");
     }
@@ -470,8 +469,7 @@ bool Runner::qsa_commit(const int64_t accepted) {
                       qsa_slot_[(size_t) il] * (max_tokens_ + 3) * dim;
         const float * bak = static_cast<const float *>(qsa_bak_) +
                             qsa_slot_[(size_t) il] * (3 + kQsaSpecRows) * dim;
-        float * pooled = static_cast<float *>(qsa_pool_) +
-                         qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
+        void * pooled = static_cast<uint8_t *>(qsa_pool_) + qsa_slot_[(size_t) il] * qsa_blocks_ * dim * 2;
         const int64_t b0 = pre_pos0 / kpool;
         const int64_t b1 = end / kpool;
         // the backup's row 0 is the first history row, at position pre_pos0

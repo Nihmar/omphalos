@@ -589,7 +589,7 @@ private:
     int64_t qsa_blocks_ = 0;         // pooled blocks the context can hold
     int64_t qsa_stride_ = 0;         // 64-bit words of a mask row
     std::vector<int64_t> qsa_slot_;  // layer -> its pooled region, -1: none
-    void * qsa_pool_ = nullptr;      // qsa_layers_ x qsa_blocks_ x 128 f32
+    void * qsa_pool_ = nullptr;      // qsa_layers_ x qsa_blocks_ x 128 f16
     void * qsa_raw_ = nullptr;       // (3 + T) x 128 f32: history + this call
     void * qsa_q_ = nullptr;         // T x 4 x 128 f32: indexer queries
     static constexpr int64_t kQsaGroup = 128;  // tokens scored per launch (#578)

@@ -2,6 +2,7 @@
 // and the top-k selection mask. Small and rare next to the main attention.
 #include "kernels/qsa.hh"
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -69,7 +70,7 @@ __global__ __launch_bounds__(kQsaDim) void qsa_norm_rope_kernel(float * __restri
 
 __global__ __launch_bounds__(kQsaDim) void qsa_pool_kernel(const float * __restrict__ raw,
                                                            const float * __restrict__ w,
-                                                           float * __restrict__ pooled,
+                                                           __half * __restrict__ pooled,
                                                            const long long b0,
                                                            const long long raw_pos0,
                                                            const long long kpool, const float eps,
@@ -85,7 +86,7 @@ __global__ __launch_bounds__(kQsaDim) void qsa_pool_kernel(const float * __restr
         x += r[k * kQsaDim];
     }
     x /= (float) kpool;
-    pooled[b * kQsaDim + d] = qs_norm_rope(x, w, buf, red, eps, n_rot, freq_base, first);
+    pooled[b * kQsaDim + d] = __float2half(qs_norm_rope(x, w, buf, red, eps, n_rot, freq_base, first));
 }
 
 // One thread per block (#578): its pooled key in registers, the queries read
@@ -96,7 +97,7 @@ __global__ __launch_bounds__(kQsaDim) void qsa_pool_kernel(const float * __restr
 constexpr int kScoreTokens = 32;  // query tokens per workgroup
 
 __global__ __launch_bounds__(256) void qsa_scores_kernel(
-    const float * __restrict__ q, const float * __restrict__ pooled, float * __restrict__ scores,
+    const float * __restrict__ q, const __half * __restrict__ pooled, float * __restrict__ scores,
     const long long tokens, const long long stride, const long long pos0, const long long kpool,
     const long long heads, const float scale) {
     const long long b = (long long) blockIdx.x * 256 + threadIdx.x;
@@ -104,14 +105,16 @@ __global__ __launch_bounds__(256) void qsa_scores_kernel(
     const long long t1 = t0 + kScoreTokens < tokens ? t0 + kScoreTokens : tokens;
     float k[kQsaDim];
     if (b < (pos0 + t1) / kpool) {
-        const float4 * kr = reinterpret_cast<const float4 *>(pooled + b * kQsaDim);
+        const uint4 * kr = reinterpret_cast<const uint4 *>(pooled + b * kQsaDim);
 #pragma unroll
-        for (int i = 0; i < kQsaDim / 4; ++i) {
-            const float4 v = kr[i];
-            k[4 * i] = v.x;
-            k[4 * i + 1] = v.y;
-            k[4 * i + 2] = v.z;
-            k[4 * i + 3] = v.w;
+        for (int i = 0; i < kQsaDim / 8; ++i) {
+            const uint4 v = kr[i];
+            const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                k[8 * i + 2 * j] = __half2float(__ushort_as_half((unsigned short) w[j]));
+                k[8 * i + 2 * j + 1] = __half2float(__ushort_as_half((unsigned short) (w[j] >> 16)));
+            }
         }
     } else {
 #pragma unroll
@@ -309,7 +312,7 @@ bool qsa_norm_rope(float * x, const float * w, const int64_t rows, const int64_t
     return hipGetLastError() == hipSuccess;
 }
 
-bool qsa_pool(const float * raw, const float * w, float * pooled, const int64_t b0, const int64_t b1,
+bool qsa_pool(const float * raw, const float * w, void * pooled, const int64_t b0, const int64_t b1,
               const int64_t raw_pos0, const int64_t kpool, const float eps, const int64_t n_rot,
               const float freq_base, hipStream_t stream) {
     if (raw == nullptr || w == nullptr || pooled == nullptr || b1 < b0 || b0 < 0 || raw_pos0 < 0 ||
@@ -320,12 +323,12 @@ bool qsa_pool(const float * raw, const float * w, float * pooled, const int64_t 
         return true;
     }
     qsa_pool_kernel<<<(unsigned) (b1 - b0), kQsaDim, 0, stream>>>(
-        raw, w, pooled, (long long) b0, (long long) raw_pos0, (long long) kpool, eps, (int) n_rot,
+        raw, w, reinterpret_cast<__half *>(pooled), (long long) b0, (long long) raw_pos0, (long long) kpool, eps, (int) n_rot,
         freq_base);
     return hipGetLastError() == hipSuccess;
 }
 
-bool qsa_scores(const float * q, const float * pooled, float * scores, const int64_t tokens,
+bool qsa_scores(const float * q, const void * pooled, float * scores, const int64_t tokens,
                 const int64_t stride, const int64_t pos0, const int64_t kpool, const int64_t heads,
                 const float scale, hipStream_t stream) {
     if (q == nullptr || pooled == nullptr || scores == nullptr || tokens <= 0 || stride <= 0 ||
@@ -337,7 +340,7 @@ bool qsa_scores(const float * q, const float * pooled, float * scores, const int
         return true;
     }
     const dim3 grid((unsigned) ((blocks + 255) / 256), (unsigned) ((tokens + kScoreTokens - 1) / kScoreTokens));
-    qsa_scores_kernel<<<grid, 256, 0, stream>>>(q, pooled, scores, (long long) tokens,
+    qsa_scores_kernel<<<grid, 256, 0, stream>>>(q, reinterpret_cast<const __half *>(pooled), scores, (long long) tokens,
                                                     (long long) stride, (long long) pos0,
                                                     (long long) kpool, (long long) heads, scale);
     return hipGetLastError() == hipSuccess;

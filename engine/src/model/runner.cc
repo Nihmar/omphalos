@@ -178,7 +178,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     }
                     const int64_t blocks = (kvcap + 3) / 4 + 1;
                     const int64_t words = (blocks + 63) / 64;
-                    ctx_bytes += n_qsa * blocks * 128 * 4 + n_qsa * (T + 3) * 128 * 4 +
+                    ctx_bytes += n_qsa * blocks * 128 * 2 + n_qsa * (T + 3) * 128 * 4 +
                                  T * h_.indexer_n_head * 128 * 4 + std::min(T, kQsaGroup) * blocks * 4 +
                                  (T + (T + 15) / 16) * words * 8;
                 }
@@ -569,7 +569,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                 if (qsa_kpool_ == 0) qsa_kpool_ = h_.compress_ratio[(size_t) il];
             }
         }
-        alloc(&qsa_pool_, (size_t) qsa_layers_ * qsa_blocks_ * 128 * 4);
+        alloc(&qsa_pool_, (size_t) qsa_layers_ * qsa_blocks_ * 128 * 2);
         // one raw-key history per QSA layer: the chunk's keys are written after
         // its own history rows, which differ per layer (#573)
         alloc(&qsa_raw_, (size_t) qsa_layers_ * (T + 3) * 128 * 4);
@@ -758,7 +758,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                 const int64_t kpool = h_.compress_ratio[(size_t) h_.n_layer];
                 mtp_qsa_blocks_ = ((kvcap + kpool - 1) / kpool + 1 + 3) / 4 * 4;
                 mtp_qsa_stride_ = (mtp_qsa_blocks_ + 63) / 64;
-                alloc(&mtp_qsa_pool_, (size_t) mtp_qsa_blocks_ * 128 * 4);
+                alloc(&mtp_qsa_pool_, (size_t) mtp_qsa_blocks_ * 128 * 2);
                 alloc(&mtp_qsa_raw_, (size_t) (T + 3) * 128 * 4);
                 alloc(&mtp_qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
                 alloc(&mtp_qsa_scores_, (size_t) T * mtp_qsa_blocks_ * 4);
@@ -1311,7 +1311,7 @@ size_t Runner::kv_prefix_bytes(const int64_t n) const {
         // the pooled key of every complete block of the prefix (#573); the
         // incomplete block's raw keys live in the checkpoint at the point
         const int64_t kpool = qsa_kpool_ > 0 ? qsa_kpool_ : 1;
-        bytes += (size_t) qsa_layers_ * (n / kpool) * 128 * 4;
+        bytes += (size_t) qsa_layers_ * (n / kpool) * 128 * 2;
     }
     return bytes;
 }
@@ -1422,13 +1422,13 @@ bool Runner::kv_prefix_copy(void * host, const int64_t n, const int64_t m, const
         const int64_t kpool = qsa_kpool_ > 0 ? qsa_kpool_ : 1;
         const int64_t nblocks = n / kpool;
         const int64_t mblocks = save ? nblocks : std::min(m / kpool, nblocks);
-        const size_t row = 128 * 4;
+        const size_t row = 128 * 2;
         for (int64_t il = 0; il < h_.n_layer && ok; ++il) {
             if (qsa_slot_.size() <= (size_t) il || qsa_slot_[(size_t) il] < 0) {
                 continue;
             }
             void * pool = static_cast<uint8_t *>(qsa_pool_) +
-                          qsa_slot_[(size_t) il] * qsa_blocks_ * 128 * 4;
+                          qsa_slot_[(size_t) il] * qsa_blocks_ * 128 * 2;
             const hipError_t e =
                 save ? hipMemcpyAsync(at, pool, (size_t) mblocks * row, hipMemcpyDeviceToHost, nullptr)
                      : hipMemcpyAsync(pool, at, (size_t) mblocks * row, hipMemcpyHostToDevice, nullptr);

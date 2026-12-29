@@ -18,17 +18,17 @@ constexpr int kQsaDim = 128;
 bool qsa_norm_rope(float * x, const float * w, int64_t rows, int64_t heads, float eps,
                    int64_t n_rot, float freq_base, int64_t pos0, hipStream_t stream);
 
-// Pools the complete blocks [b0, b1) into `pooled` [b, kQsaDim]: the mean of
+// Pools the complete blocks [b0, b1) into `pooled` [b, kQsaDim], f16: the mean of
 // the block's `kpool` raw keys (raw rows 4*b - raw_pos0 ...), rms_norm * w,
 // NeoX RoPE at the block's first position. One workgroup per block.
-bool qsa_pool(const float * raw, const float * w, float * pooled, int64_t b0, int64_t b1,
+bool qsa_pool(const float * raw, const float * w, void * pooled, int64_t b0, int64_t b1,
               int64_t raw_pos0, int64_t kpool, float eps, int64_t n_rot, float freq_base,
               hipStream_t stream);
 
 // scores[t, b] = sum over heads of max(0, dot(q[t,h], pooled[b])) / sqrt(dim),
 // for b < (pos0 + t + 1) / kpool. One thread per block, 32 tokens per
 // workgroup; `stride` is the score row's length (a multiple of 4).
-bool qsa_scores(const float * q, const float * pooled, float * scores, int64_t tokens,
+bool qsa_scores(const float * q, const void * pooled, float * scores, int64_t tokens,
                 int64_t stride, int64_t pos0, int64_t kpool, int64_t heads, float scale,
                 hipStream_t stream);
 
