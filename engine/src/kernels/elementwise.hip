@@ -350,7 +350,8 @@ __global__ void hc_norm_kernel(const float * __restrict__ x, const float * __res
 }
 
 __global__ void hc_gated_mean_kernel(const float * __restrict__ x, const float * __restrict__ gate,
-                                     float * __restrict__ out, const long long ne, const long long hc) {
+                                     __half * __restrict__ y, __half * __restrict__ y_lo, const long long ne,
+                                     const long long hc) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     const long long t = blockIdx.y;
     for (long long d = i; d < ne; d += (long long) blockDim.x * gridDim.x) {
@@ -359,7 +360,10 @@ __global__ void hc_gated_mean_kernel(const float * __restrict__ x, const float *
             const long long k = (t * hc + s) * ne + d;
             acc += x[k] / (1.0f + expf(-gate[k]));
         }
-        out[t * ne + d] = acc / (float) hc;
+        const float v = acc / (float) hc;
+        const __half h = __float2half(v);
+        y[t * ne + d] = h;
+        y_lo[t * ne + d] = __float2half(v - __half2float(h));
     }
 }
 
@@ -372,7 +376,8 @@ __global__ void hc_combine_kernel(float * __restrict__ res, const float * __rest
         const float b = blk[t * ne + d];
         for (long long s = 0; s < hc; ++s) {
             const float w = 2.0f / (1.0f + expf(-inject[t * hc + s]));
-            res[(t * hc + s) * ne + d] += b * w;
+            float & r = res[(t * hc + s) * ne + d];
+            r = fmaf(b, w, r);  // as hc_pre_kernel's
         }
     }
 }
@@ -420,14 +425,15 @@ bool hc_norm(const float * x, const float * w, float * out, const int64_t tokens
     return hipGetLastError() == hipSuccess;
 }
 
-bool hc_gated_mean(const float * x, const float * gate, float * out, const int64_t tokens,
+bool hc_gated_mean(const float * x, const float * gate, void * y_f16, void * y_lo_f16, const int64_t tokens,
                    const int64_t ne, const int64_t hc, hipStream_t stream) {
-    if (x == nullptr || gate == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+    if (x == nullptr || gate == nullptr || y_f16 == nullptr || y_lo_f16 == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
         return false;
     }
     const unsigned gx = (unsigned) std::min<int64_t>((ne + kBlock - 1) / kBlock, 64);
     const dim3 grid(gx, (unsigned) tokens);
-    hc_gated_mean_kernel<<<grid, kBlock, 0, stream>>>(x, gate, out, (long long) ne,
+    hc_gated_mean_kernel<<<grid, kBlock, 0, stream>>>(x, gate, reinterpret_cast<__half *>(y_f16),
+                                                      reinterpret_cast<__half *>(y_lo_f16), (long long) ne,
                                                       (long long) hc);
     return hipGetLastError() == hipSuccess;
 }
@@ -485,15 +491,12 @@ __global__ void hc_broadcast_kernel(const float * __restrict__ x, float * __rest
     }
 }
 
-__global__ void scale_f32_kernel(const float * __restrict__ x, float * __restrict__ out,
-                                 const long long n, const float scale, const int silu) {
+__global__ void silu_f16_kernel(const float * __restrict__ x, __half * __restrict__ out,
+                                const long long n, const float scale) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        float v = x[i] * scale;
-        if (silu) {
-            v = v / (1.0f + expf(-v));
-        }
-        out[i] = v;
+        const float v = x[i] * scale;
+        out[i] = __float2half(v / (1.0f + expf(-v)));
     }
 }
 
@@ -549,13 +552,12 @@ bool hc_broadcast(const float * x, float * out, const int64_t tokens, const int6
     return hipGetLastError() == hipSuccess;
 }
 
-bool scale_f32(const float * x, float * out, const int64_t n, const float scale, const bool silu,
-               hipStream_t stream) {
+bool silu_f16(const float * x, void * out, const int64_t n, const float scale, hipStream_t stream) {
     if (x == nullptr || out == nullptr || n <= 0) {
         return false;
     }
-    scale_f32_kernel<<<(unsigned) ((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-        x, out, (long long) n, scale, silu ? 1 : 0);
+    silu_f16_kernel<<<(unsigned) ((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+        x, reinterpret_cast<__half *>(out), (long long) n, scale);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -569,39 +571,109 @@ bool hc_dot(const float * a, const float * b, float * out, const int64_t tokens,
     return hipGetLastError() == hipSuccess;
 }
 
-__global__ void hc_project_kernel(const float * __restrict__ w, const float * __restrict__ x,
-                                  float * __restrict__ out, const long long k, const long long hc,
-                                  const float scale) {
-    extern __shared__ float sdata[];
-    const long long row = blockIdx.x;
-    const long long t = blockIdx.y;
-    const float * wr = w + row * k;
-    const float * xr = x + t * k;
-    float acc = 0.0f;
-    for (long long i = threadIdx.x; i < k; i += blockDim.x) {
-        acc += wr[i] * xr[i];
-    }
-    sdata[threadIdx.x] = acc;
-    __syncthreads();
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if ((int) threadIdx.x < stride) {
-            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+// One workgroup per token, 1024 threads with two float4 of the hc*ne = 8192
+// values each: index i = tid + 1024 k is stream i / 512.
+constexpr int kHcThreads = 1024;
+constexpr int kHcStreams = 4;
+constexpr int kHcEmbd = 2048;
+
+__global__ __launch_bounds__(kHcThreads) void hc_pre_kernel(
+    float * __restrict__ x, const float * __restrict__ blk, const float * __restrict__ gamma,
+    const float * __restrict__ inject, float * __restrict__ inj, float * __restrict__ xn,
+    __half * __restrict__ xn16, const float eps) {
+    constexpr int kWaves = kHcThreads / 32;
+    constexpr int kV = kHcEmbd / 4;  // float4 per stream
+    __shared__ float part[kWaves][kHcStreams];
+    const long long t = blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    float4 * x4 = reinterpret_cast<float4 *>(x + t * kHcStreams * kHcEmbd);
+    const float4 * g4 = reinterpret_cast<const float4 *>(gamma);
+    float4 v[2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * kHcThreads;
+        v[k] = x4[i];
+        if (blk != nullptr) {
+            const float4 b = reinterpret_cast<const float4 *>(blk + t * kHcEmbd)[i % kV];
+            const float w = 2.0f / (1.0f + expf(-inj[t * kHcStreams + i / kV]));
+            v[k] = {fmaf(b.x, w, v[k].x), fmaf(b.y, w, v[k].y), fmaf(b.z, w, v[k].z), fmaf(b.w, w, v[k].w)};
+            x4[i] = v[k];
         }
-        __syncthreads();
+        float s = v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_xor(s, off);
+        }
+        if (lane == 0) {
+            part[wave][k] = s;
+        }
     }
-    if (threadIdx.x == 0) {
-        out[t * hc + row] = sdata[0] * scale;
+    __syncthreads();
+    // threads 0..511 hold streams 0 and 2, the others 1 and 3: 16 waves each
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        float s = lane < kWaves / 2 ? part[(wave & (kWaves / 2)) + lane][k] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_xor(s, off);
+        }
+        const float inv = 1.0f / sqrtf(s / (float) kHcEmbd + eps);
+        const int i = tid + k * kHcThreads;
+        const float4 g = g4[i];
+        v[k] = {v[k].x * inv * g.x, v[k].y * inv * g.y, v[k].z * inv * g.z, v[k].w * inv * g.w};
+        reinterpret_cast<float4 *>(xn + t * kHcStreams * kHcEmbd)[i] = v[k];
+        __half2 * h = reinterpret_cast<__half2 *>(xn16 + t * kHcStreams * kHcEmbd) + 2 * i;
+        h[0] = __floats2half2_rn(v[k].x, v[k].y);
+        h[1] = __floats2half2_rn(v[k].z, v[k].w);
+    }
+    if (inject == nullptr) {
+        return;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < kHcStreams; ++s) {
+        const float4 * w4 = reinterpret_cast<const float4 *>(inject + (long long) s * kHcStreams * kHcEmbd);
+        float d = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const float4 w = w4[tid + k * kHcThreads];
+            d += w.x * v[k].x + w.y * v[k].y + w.z * v[k].z + w.w * v[k].w;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            d += __shfl_xor(d, off);
+        }
+        if (lane == 0) {
+            part[wave][s] = d;
+        }
+    }
+    __syncthreads();
+    if (wave == 0) {
+#pragma unroll
+        for (int s = 0; s < kHcStreams; ++s) {
+            float d = part[lane][s];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d += __shfl_xor(d, off);
+            }
+            if (lane == 0) {
+                inj[t * kHcStreams + s] = d / (float) kHcStreams;
+            }
+        }
     }
 }
 
-bool hc_project(const float * w, const float * x, float * out, const int64_t tokens,
-                const int64_t hc_dim, const int64_t hc, hipStream_t stream) {
-    if (w == nullptr || x == nullptr || out == nullptr || tokens <= 0 || hc_dim <= 0 || hc <= 0) {
+bool hc_pre(float * x, const float * blk, const float * gamma, const float * inject, float * inj, float * xn,
+            void * xn_f16, const int64_t tokens, const int64_t ne, const int64_t hc, const float eps,
+            hipStream_t stream) {
+    if (x == nullptr || gamma == nullptr || xn == nullptr || xn_f16 == nullptr || tokens <= 0 ||
+        ((blk != nullptr || inject != nullptr) && inj == nullptr) || ne != kHcEmbd || hc != kHcStreams) {
         return false;
     }
-    const dim3 grid((unsigned) hc, (unsigned) tokens);
-    hc_project_kernel<<<grid, kBlock, kBlock * sizeof(float), stream>>>(
-        w, x, out, (long long) hc_dim, (long long) hc, 1.0f / (float) hc);
+    hc_pre_kernel<<<(unsigned) tokens, kHcThreads, 0, stream>>>(x, blk, gamma, inject, inj, xn,
+                                                                reinterpret_cast<__half *>(xn_f16), eps);
     return hipGetLastError() == hipSuccess;
 }
 

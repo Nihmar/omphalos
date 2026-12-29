@@ -178,8 +178,9 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     }
                     const int64_t blocks = (kvcap + 3) / 4 + 1;
                     const int64_t words = (blocks + 63) / 64;
-                    ctx_bytes += n_qsa * blocks * 128 * 4 + (T + 3) * 128 * 4 +
-                                 T * h_.indexer_n_head * 128 * 4 + T * blocks * 4 + T * words * 8;
+                    ctx_bytes += n_qsa * blocks * 128 * 2 + n_qsa * (T + 3) * 128 * 4 +
+                                 T * h_.indexer_n_head * 128 * 4 + std::min(T, kQsaGroup) * blocks * 4 +
+                                 (T + (T + 15) / 16) * words * 8;
                 }
                 }
                 // The chunk-sized allocations past a 512 chunk, which the margin
@@ -194,18 +195,26 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     const int64_t ffn_n = std::max(std::max(h_.n_ff, std::max(std::max(h_.n_ff_exp, h_.n_ff_shexp),
                                                                               h_.ssm_inner)),
                                                    topk * h_.n_ff_exp);
-                    const int64_t mtp_rows = mtp ? 2 * ne * 4 : 0;
-                    const int64_t per_token = 4 * ne * 4 + ne * 2 + fused * 4 + ssm_v * 4 + 2 * attn_q * 4 +
-                                              2 * attn_kv * 4 + ffn_n * (4 + 4 + 2) +
-                                              topk * (4 + ne * 4 + ne * 2 + ne * 4 + 4 + 4) + h_.n_expert * 4 +
+                    // a last-row head with a GEMV never takes head_chunked (#578)
+                    const omph::gguf::TensorInfo * head = file_.tensor("output.weight");
+                    const bool rows_head = use_gemv && last_logits_only && head != nullptr && has_gemv_type(head->type);
+                    const int64_t streams = h_.qwen4() ? h_.hc : 1;  // of x_ and the MTP h rows
+                    const int64_t mtp_rows = mtp ? streams * ne * 4 : 0;
+                    // the experts' output rows, which the attention and the delta-net
+                    // borrow when theirs fit (#578)
+                    const int64_t rows = topk * ne * 4;
+                    const int64_t attn_own = 2 * (attn_q + attn_kv) * 4 <= rows ? 0 : 2 * (attn_q + attn_kv) * 4;
+                    const int64_t per_token = (3 + streams) * ne * 4 + 2 * ne * 2 + fused * 4 + ssm_v * 4 + attn_own +
+                                              ffn_n * (4 + 4 + 2) + 2 * rows + topk * 12 + h_.n_expert * 4 +
                                               (h_.n_layer + 1) * topk * 4 + mtp_rows +
-                                              std::min<int64_t>(h_.n_vocab, 32768) * 4;
-                    const int64_t gdn = h_.ssm_n_vh > 0
-                                            ? (omph::kernels::gdn_work_floats(T, h_.ssm_n_vh, h_.ssm_n_kh) +
-                                               omph::kernels::gdn_wy_floats(T, h_.ssm_n_vh, h_.ssm_n_kh)) * 4 *
-                                                  (T - 512) / T
-                                            : 0;
-                    act_bytes = per_token * (T - 512) + gdn;
+                                              (rows_head ? 0 : std::min<int64_t>(h_.n_vocab, 32768) * 4);
+                    act_bytes = per_token * (T - 512);
+                    if (h_.ssm_n_vh > 0) {
+                        for (const int64_t gdn : {omph::kernels::gdn_work_floats(T, h_.ssm_n_vh, h_.ssm_n_kh) * 4,
+                                                  omph::kernels::gdn_wy_floats(T, h_.ssm_n_vh, h_.ssm_n_kh) * 4}) {
+                            act_bytes += gdn <= rows * T ? 0 : gdn / T * (T - 512);
+                        }
+                    }
                 }
                 if (env_.timing) {
                     std::fprintf(stderr, "expert budget: margin %lld + context %lld + chunk %lld MiB\n",
@@ -462,17 +471,15 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     if (h_.qwen4()) {
         // Hyper-connections (#573): the grouped norm's f16 input, the up
         // projection's gate, the low-rank pair's input and the scatter weights.
-        alloc(&xn_, T * h_.hc * ne * 4);
-        alloc(&hcg_, T * h_.hc * ne * 4);
-        alloc(&hclo_, T * h_.hc_low_rank * 4);
-        alloc(&hcinj_, T * h_.hc * 4);
-        alloc(&mixed_, T * ne * 4);
-        alloc(&hcx16_, T * h_.hc * ne * 2);
-        // the per-layer embedding's temporaries (the conv padding fits the batch)
-        alloc(&ple_norm_, T * h_.hc * ne * 4);
+        const int64_t R = std::min(T, kHcRows);
         ple_hist_ = (h_.ple_conv_kernel - 1) * h_.ple_ngram;
-        ple_pad_rows_ = ple_hist_ + T;
-        alloc(&ple_pad_, ple_pad_rows_ * h_.hc * ne * 4);
+        alloc(&xn_, (ple_hist_ + R) * h_.hc * ne * 4);
+        alloc(&hcg_, R * h_.hc * ne * 4);
+        alloc(&hclo_, R * h_.hc_low_rank * 4);
+        alloc(&hcinj_, T * h_.hc * 4);
+        alloc(&hcx16_, R * h_.hc * ne * 2);
+        // a verification's per-layer embedding conv input, kept until commit()
+        alloc(&ple_pad_, (ple_hist_ + std::min(T, kQsaSpecRows)) * h_.hc * ne * 4);
         alloc(&ple_state_, ple_hist_ * h_.hc * ne * 4);
         if (hipMemset(ple_state_, 0, (size_t) ple_hist_ * h_.hc * ne * 4) != hipSuccess) {
             throw std::runtime_error("cannot zero the per-layer embedding state");
@@ -485,10 +492,6 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     }
     alloc(&fused_, T * fused * 4);
     alloc(&z_, T * ssm_v * 4);
-    alloc(&q_, T * attn_q * 4);
-    alloc(&gate_, T * attn_q * 4);
-    alloc(&k_, T * attn_kv * 4);  // attention only: the delta-net reads qkv itself
-    alloc(&v_, T * attn_kv * 4);
     // The FFN scratch: the dense width, or on an expert model (#493, where
     // n_ff is 0) the widest of the expert / shared FFN and the delta-net's
     // output, which the GDN writes into the same buffer (out16, ssm_inner per
@@ -501,6 +504,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     alloc(&ffn1_, T * ffn_n_ * 4);
     alloc(&ffn2_, T * ffn_n_ * 4);
     alloc(&ffn16_, T * ffn_n_ * 2);
+    const size_t moe_rows = h_.moe() ? (size_t) T * h_.n_expert_used * ne * 4 : 0;  // moe_down_, moe_xo_
     if (h_.moe()) {
         moe_ids_stride_ = T * h_.n_expert_used;
         alloc(&moe_ids_, (size_t) moe_eptr_host_.size() / 3 / (size_t) h_.n_expert * (size_t) moe_ids_stride_ *
@@ -508,8 +512,8 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&moe_w_, (size_t) T * h_.n_expert_used * sizeof(float));
         // the batched path keeps one down output per gathered row (#494)
         alloc(&moe_down_, (size_t) T * h_.n_expert_used * ne * 4);
-        alloc(&moe_xg_, (size_t) T * h_.n_expert_used * ne * 2);
         alloc(&moe_xo_, (size_t) T * h_.n_expert_used * ne * 4);
+        moe_xg_ = moe_xo_;  // read by gate / up, before the first write of xo (#578)
         alloc(&moe_xgi_, (size_t) T * h_.n_expert_used * sizeof(int));
         alloc(&moe_slot_, (size_t) T * h_.n_expert_used * sizeof(int));
         alloc(&moe_off_, ((size_t) h_.n_expert + 1) * sizeof(int));
@@ -520,6 +524,23 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&moe_act_, ((size_t) h_.n_expert + 1) * sizeof(int));
         moe_host_ids_.resize((size_t) T * h_.n_expert_used);
         moe_counts_.resize((size_t) h_.n_expert);
+    }
+    // Attention only (the delta-net reads qkv itself): an expert model's live in
+    // the experts' output rows, which a layer writes after its attention (#578).
+    {
+        const size_t q_row = (size_t) T * attn_q * 4;
+        const size_t kv_row = (size_t) T * attn_kv * 4;
+        if (2 * (q_row + kv_row) <= moe_rows) {
+            q_ = moe_down_;
+            gate_ = static_cast<uint8_t *>(q_) + q_row;
+            k_ = static_cast<uint8_t *>(gate_) + q_row;
+            v_ = static_cast<uint8_t *>(k_) + kv_row;
+        } else {
+            alloc(&q_, q_row);
+            alloc(&gate_, q_row);
+            alloc(&k_, kv_row);
+            alloc(&v_, kv_row);
+        }
     }
     last_logits_only_ = last_logits_only;
     // The head's rows go to the host in batches of kHeadRows: a whole chunk
@@ -538,7 +559,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         // the incomplete block's raw keys, and this call's queries, scores and
         // selection masks. The pooled keys are the cache; the rest is scratch.
         qsa_enabled_ = true;
-        qsa_blocks_ = (max_seq_ + 3) / 4 + 1;
+        qsa_blocks_ = ((max_seq_ + 3) / 4 + 1 + 3) / 4 * 4;  // score rows are read 4 at a time
         qsa_stride_ = (qsa_blocks_ + 63) / 64;
         qsa_slot_.assign((size_t) h_.n_layer, -1);
         for (int64_t il = 0; il < h_.n_layer; ++il) {
@@ -548,13 +569,14 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                 if (qsa_kpool_ == 0) qsa_kpool_ = h_.compress_ratio[(size_t) il];
             }
         }
-        alloc(&qsa_pool_, (size_t) qsa_layers_ * qsa_blocks_ * 128 * 4);
+        alloc(&qsa_pool_, (size_t) qsa_layers_ * qsa_blocks_ * 128 * 2);
         // one raw-key history per QSA layer: the chunk's keys are written after
         // its own history rows, which differ per layer (#573)
         alloc(&qsa_raw_, (size_t) qsa_layers_ * (T + 3) * 128 * 4);
         alloc(&qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
-        alloc(&qsa_scores_, (size_t) T * qsa_blocks_ * 4);
+        alloc(&qsa_scores_, (size_t) std::min(T, kQsaGroup) * qsa_blocks_ * 4);
         alloc(&qsa_mask_, (size_t) T * qsa_stride_ * 8);
+        alloc(&qsa_union_, (size_t) ((T + 15) / 16) * qsa_stride_ * 8);
         alloc(&qsa_bak_, (size_t) qsa_layers_ * (3 + kQsaSpecRows) * 128 * 4);
     }
     int64_t n_kv = 0;
@@ -719,13 +741,12 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&mtp_vq_, (size_t) mtp_cap_ * attn_kv / 2);
         alloc(&mtp_vs_, (size_t) mtp_cap_ * h_.n_head_kv * nblk * 2);
         const int64_t hs = mtp_h_size();
-        alloc(&mtp_hlast_, (size_t) T * hs * 4);
-        alloc(&mtp_hin_, (size_t) T * hs * 4);
+        alloc(&mtp_h_, (size_t) (T + 1) * hs * 4);
         alloc(&mtp_pending_, (size_t) hs * 4);
         alloc(&mtp_g_, (size_t) hs * 4);
         if (h_.qwen4()) {
-            // hc * T rows of [e_norm; h_norm], f16
-            alloc(&mtp_cat_, (size_t) T * h_.hc * 2 * ne * 2);
+            // hc rows of [e_norm; h_norm] per token, f16
+            alloc(&mtp_cat_, (size_t) std::min(T, kHcRows) * h_.hc * 2 * ne * 2);
             // The MTP indexer only works while its cache maps positions to
             // rows one to one (mtp_window_ == 0, contexts <= 2*window + sinks).
             mtp_qsa_ = env_.mtp_qsa && mtp_window_ == 0 && mtp_L_.index_q.t != nullptr &&
@@ -735,9 +756,9 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                        h_.compress_ratio[(size_t) h_.n_layer] > 1;
             if (mtp_qsa_) {
                 const int64_t kpool = h_.compress_ratio[(size_t) h_.n_layer];
-                mtp_qsa_blocks_ = (kvcap + kpool - 1) / kpool + 1;
+                mtp_qsa_blocks_ = ((kvcap + kpool - 1) / kpool + 1 + 3) / 4 * 4;
                 mtp_qsa_stride_ = (mtp_qsa_blocks_ + 63) / 64;
-                alloc(&mtp_qsa_pool_, (size_t) mtp_qsa_blocks_ * 128 * 4);
+                alloc(&mtp_qsa_pool_, (size_t) mtp_qsa_blocks_ * 128 * 2);
                 alloc(&mtp_qsa_raw_, (size_t) (T + 3) * 128 * 4);
                 alloc(&mtp_qsa_q_, (size_t) T * h_.indexer_n_head * 128 * 4);
                 alloc(&mtp_qsa_scores_, (size_t) T * mtp_qsa_blocks_ * 4);
@@ -754,11 +775,12 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     if (h_.moe() && h_.ssm_n_vh > 0) {
         const int64_t work = omph::kernels::gdn_work_floats(T, h_.ssm_n_vh, h_.ssm_n_kh);
         const int64_t wy = omph::kernels::gdn_wy_floats(T, h_.ssm_n_vh, h_.ssm_n_kh);
-        if (work * 4 > T * ffn_n_ * 4) {
-            alloc(&gdn_work_, (size_t) work * 4);
+        // ... in the experts' output rows, like the attention's buffers (#578)
+        if (work > T * ffn_n_) {
+            gdn_work_ = (size_t) work * 4 <= moe_rows ? moe_down_ : mem_.device((size_t) work * 4);
         }
-        if ((size_t) wy * 4 > (size_t) T * ffn_n_ * 4) {
-            alloc(&gdn_wy_, (size_t) wy * 4);
+        if (wy > T * ffn_n_) {
+            gdn_wy_ = (size_t) wy * 4 <= moe_rows ? moe_xo_ : mem_.device((size_t) wy * 4);
         }
     }
     // Delta-net state + the two conv tails, for the recurrent layers only
@@ -1289,7 +1311,7 @@ size_t Runner::kv_prefix_bytes(const int64_t n) const {
         // the pooled key of every complete block of the prefix (#573); the
         // incomplete block's raw keys live in the checkpoint at the point
         const int64_t kpool = qsa_kpool_ > 0 ? qsa_kpool_ : 1;
-        bytes += (size_t) qsa_layers_ * (n / kpool) * 128 * 4;
+        bytes += (size_t) qsa_layers_ * (n / kpool) * 128 * 2;
     }
     return bytes;
 }
@@ -1400,13 +1422,13 @@ bool Runner::kv_prefix_copy(void * host, const int64_t n, const int64_t m, const
         const int64_t kpool = qsa_kpool_ > 0 ? qsa_kpool_ : 1;
         const int64_t nblocks = n / kpool;
         const int64_t mblocks = save ? nblocks : std::min(m / kpool, nblocks);
-        const size_t row = 128 * 4;
+        const size_t row = 128 * 2;
         for (int64_t il = 0; il < h_.n_layer && ok; ++il) {
             if (qsa_slot_.size() <= (size_t) il || qsa_slot_[(size_t) il] < 0) {
                 continue;
             }
             void * pool = static_cast<uint8_t *>(qsa_pool_) +
-                          qsa_slot_[(size_t) il] * qsa_blocks_ * 128 * 4;
+                          qsa_slot_[(size_t) il] * qsa_blocks_ * 128 * 2;
             const hipError_t e =
                 save ? hipMemcpyAsync(at, pool, (size_t) mblocks * row, hipMemcpyDeviceToHost, nullptr)
                      : hipMemcpyAsync(pool, at, (size_t) mblocks * row, hipMemcpyHostToDevice, nullptr);
@@ -2252,6 +2274,7 @@ bool Runner::verify(const std::vector<int32_t> & toks, const int64_t pos0,
     verify_tokens_ = T;
     verify_pos0_ = pos0;
     argmax.clear();
+    verify_logits_.clear();
     verify_argmax_ = rows == nullptr ? &argmax : nullptr;
     std::vector<float> logits;
     const bool ok = forward(toks, logits, std::string(), pos0, true, nullptr);
@@ -2272,6 +2295,21 @@ bool Runner::verify(const std::vector<int32_t> & toks, const int64_t pos0,
         // the same rule as the device's packed argmax and the sampler's (#318)
         argmax[(size_t) t] = omph::model::argmax_finite(logits.data() + t * h_.n_vocab, h_.n_vocab);
     }
+    verify_logits_ = std::move(logits);
+    return true;
+}
+
+bool Runner::greedy_row(const int64_t t, std::vector<float> & row) {
+    row.resize((size_t) h_.n_vocab);
+    if (!verify_logits_.empty()) {
+        const auto at = verify_logits_.begin() + (std::ptrdiff_t) (t * h_.n_vocab);
+        std::copy(at, at + (std::ptrdiff_t) h_.n_vocab, row.begin());
+        return true;
+    }
+    if (hipMemcpy(row.data(), static_cast<const float *>(logits_) + t * h_.n_vocab, (size_t) h_.n_vocab * 4,
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+        return fail("greedy_row: copy failed");
+    }
     return true;
 }
 
@@ -2289,6 +2327,7 @@ bool Runner::commit(const int64_t accepted, const int64_t drafts_accepted) {
     if (T == 0 || accepted < 1 || accepted > T) {
         return fail("commit: no verification, or accepted out of range");
     }
+    verify_logits_.clear();
     if (h_.qwen4() && (!ple_commit(accepted) || !qsa_commit(accepted))) {
         return false;
     }

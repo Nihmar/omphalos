@@ -95,11 +95,9 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
             return fail("mtp: input failed");
         }
         // the block's attention is one of the model's hyper-connection layers
+        hc_blk_ = nullptr;
         qsa_cur_ = nullptr;
-        if (!hc_mix(L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inject, T,
-                    static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
-            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
-                                            nullptr)) {
+        if (!hc_mix(L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inject, T)) {
             return fail("mtp: attention mix failed");
         }
         // the drafter's indexer (#573): the fill advances its pooled keys, a
@@ -152,19 +150,12 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
     }
     if (h_.qwen4()) {
         // the same HC combine/FFN/combine as a trunk layer
-        if (!hc_combine(T, static_cast<const float *>(blk_), static_cast<const float *>(hcinj_))) {
-            return false;
-        }
-        if (!hc_mix(L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inject, T,
-                    static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
-            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
-                                            nullptr) ||
+        hc_blk_ = static_cast<const float *>(blk_);
+        if (!hc_mix(L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inject, T) ||
             !moe_ffn(L0, T)) {
             return fail("mtp: ffn failed");
         }
-        if (!hc_combine(T, static_cast<const float *>(cur_), static_cast<const float *>(hcinj_))) {
-            return false;
-        }
+        hc_blk_ = static_cast<const float *>(cur_);
     } else {
     // x = ffn(post_norm(x + attn)) + (x + attn), as a stack layer
     const LayerWeights & L = mtp_L_;
@@ -200,12 +191,11 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
     // g = the head mix of the last row: the draft's logits, and the h of a
     // chained draft (qwen4: the block's raw HC residual, as in graph_mtp)
     if (h_.qwen4()) {
-        if (!hc_mix(mtp_head_gamma_, mtp_head_down_, mtp_head_up_, nullptr, T,
-                    static_cast<float *>(mixed_), nullptr) ||
+        if (!hc_mix(mtp_head_gamma_, mtp_head_down_, mtp_head_up_, nullptr, T) ||
             hipMemcpy(mtp_g_, static_cast<const uint8_t *>(x_) + (size_t) (T - 1) * mtp_h_size() * 4,
                       (size_t) mtp_h_size() * 4, hipMemcpyDeviceToDevice) != hipSuccess ||
-            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_) + (T - 1) * ne,
-                                            h16_, ne, nullptr)) {
+            (T > 1 && hipMemcpy(h16_, static_cast<const uint8_t *>(h16_) + (size_t) (T - 1) * ne * 2,
+                                (size_t) ne * 2, hipMemcpyDeviceToDevice) != hipSuccess)) {
             return fail("mtp: head failed");
         }
     } else {
@@ -276,20 +266,22 @@ bool Runner::mtp_fill(const int64_t keep) {
     }
     // h rows of the pairs: [h_{pos0-1}; h_{pos0} .. h_{pos0+keep-2}]
     const size_t row = (size_t) mtp_h_size() * 4;
-    auto * hin = static_cast<uint8_t *>(mtp_hin_);
+    auto * hin = static_cast<uint8_t *>(mtp_h_);
     if (hipMemcpy(hin, mtp_pending_, row, hipMemcpyDeviceToDevice) != hipSuccess ||
-        (keep > 1 && hipMemcpy(hin + row, mtp_hlast_, row * (size_t) (keep - 1),
-                               hipMemcpyDeviceToDevice) != hipSuccess) ||
-        hipMemcpy(mtp_pending_, static_cast<const uint8_t *>(mtp_hlast_) + row * (keep - 1),
-                  row, hipMemcpyDeviceToDevice) != hipSuccess) {
+        hipMemcpy(mtp_pending_, hin + row * (size_t) keep, row, hipMemcpyDeviceToDevice) != hipSuccess) {
         return fail("mtp fill: h copy failed");
     }
     // a prompt fills only its sinks and its last window (#171; with images:
     // every row, the forward's image rows and M-RoPE positions are for [0, keep))
     const auto fill = [&](const int64_t a, const int64_t b) {  // rows [a, b) of the forward
-        return a >= b || mtp_block(last_toks_.data() + a,
-                                   static_cast<const float *>(mtp_hin_) + a * mtp_h_size(),
-                                   last_pos0_ + a, b - a, true, nullptr, nullptr, inputs_);
+        const int64_t step = h_.qwen4() ? kHcRows : b - a;  // mtp_cat_'s rows (#578)
+        for (int64_t t = a; t < b; t += step) {
+            if (!mtp_block(last_toks_.data() + t, static_cast<const float *>(mtp_h_) + t * mtp_h_size(),
+                           last_pos0_ + t, std::min(step, b - t), true, nullptr, nullptr, inputs_)) {
+                return false;
+            }
+        }
+        return true;
     };
     if (inputs_ != nullptr || mtp_fill_from_ <= last_pos0_) {
         return fill(0, keep);

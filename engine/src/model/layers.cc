@@ -527,6 +527,7 @@ bool Runner::attn_impl(const KvView & kv_in, const int64_t pos0, const int64_t T
             omph::kernels::KvCache kvq = kv;
             kvq.qsa = qsa_cur_ != nullptr ? qsa_cur_ + t0 * qsa_cur_stride_ : nullptr;
             kvq.qsa_stride = qsa_cur_stride_;
+            kvq.qsa_union = static_cast<uint64_t *>(qsa_union_);
             // #409 step 2/3: with the split groups on (or the streaming working
             // set), a call stages each group of key splits and merges at the end.
             // The MTP block (layer < 0) keeps its whole windowed cache and its

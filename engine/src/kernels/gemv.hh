@@ -157,6 +157,15 @@ bool gemv_tokens(uint32_t type, const void * packed, const void * x_f16, float *
 bool gemv_multi(uint32_t type, const void * packed, const void * x_f16, float * y, int64_t rows,
                 int64_t k, int nt, hipStream_t stream);
 
+// The gate of Qwen4's hyper-connection mix for 1..16 tokens (#578), in two
+// launches instead of four: lo = f16(silu(down x / hc)), then y + y_lo = f16
+// halves of the mean over the hc streams of xn * sigmoid(up lo). x_f16 is xn in
+// f16. Q8_0 tiles (the types of both published files), hc = 4, a 256-wide lo;
+// false (nothing issued) otherwise.
+bool gemv_hc(uint32_t down_type, const void * down, uint32_t up_type, const void * up, const void * x_f16,
+             const float * xn, void * lo_f16, void * y_f16, void * y_lo_f16, int64_t ne, int64_t hc, int64_t lr,
+             int nt, hipStream_t stream);
+
 // The sibling GEMVs of one input (2..kGemvGroupMax tensors, the same k) for
 // NT = 1..16 tokens (a speculative verification) in one launch (#214, #255):
 // each member's results as gemv_multi / gemv_tokens give them, bit for bit.

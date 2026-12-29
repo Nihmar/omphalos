@@ -17,6 +17,7 @@
 #include "model/diskcache.hh"
 #include "model/sampler.hh"
 #include "runtime/options.hh"
+#include "text/json_grammar.hh"
 #include "text/tokenizer.hh"
 
 namespace omph::model {
@@ -39,6 +40,11 @@ struct GenerateRequest {
     bool speculative = true;   // MTP drafts when the model has them: greedy gets plain greedy's tokens,
                                // sampling plain sampling's distribution (speculative sampling, #197)
     std::vector<int32_t> stop;  // extra stop tokens (the end-of-generation ones always stop)
+    // Constrained JSON (`response_format`): the generated text conforms to the
+    // schema, and the generation ends when the JSON does. With
+    // `json_after_think` the constraint starts after `</think>`.
+    std::shared_ptr<const omph::text::JsonSchema> json;
+    bool json_after_think = false;
     // The images of the prompt, one per <|image_pad|> token, in order (#160).
     std::vector<std::shared_ptr<const Image>> images;
     std::vector<float> * prefill_logits = nullptr;  // validation: the logits after the prompt
@@ -193,6 +199,7 @@ private:
     std::unique_ptr<omph::text::Tokenizer> tokenizer_;
     std::unique_ptr<Runner> runner_;
     std::vector<int32_t> eog_;
+    std::unique_ptr<omph::text::TokenBytes> token_bytes_;  // built by the first constrained request
     std::vector<int32_t> seq_;  // the tokens whose KV / state are in the caches
     // The digest of each image occurrence in seq_ (index = -1 - id, #363):
     // prefix matching compares these, so a different image at the same set of

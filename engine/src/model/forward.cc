@@ -666,28 +666,34 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
     }
     if (h_.qwen4()) {
         // the embedding becomes hc identical residual streams (#573)
+        hc_blk_ = nullptr;
         if (!omph::kernels::hc_broadcast(static_cast<const float *>(cur_),
                                          static_cast<float *>(x_), T, ne, h_.hc, nullptr)) {
             return fail("hyper-connection init failed");
         }
         if (qsa_enabled_) {
+            if (qsa_raw_pos0_ + qsa_hist_ != start_pos) {
+                return fail("QSA: the indexer's history does not end where the forward starts");
+            }
             qsa_fwd_pos0_ = qsa_raw_pos0_;
             qsa_fwd_hist_ = qsa_hist_;
         }
         for (int64_t il = 0; il < h_.n_layer; ++il) {
             const LayerWeights & L = layers_[(size_t) il];
-            if (h_.is_ple(il) && !ple_layer(L, T, start_pos, toks)) {
+            if (h_.is_ple(il) && !hc_flush(T)) {
                 return false;
+            }
+            for (int64_t t0 = 0; h_.is_ple(il) && t0 < T; t0 += kHcRows) {
+                if (!ple_layer(L, std::min(kHcRows, T - t0), start_pos + t0, toks.data() + t0, t0)) {
+                    return false;
+                }
             }
             // x = res_hc + mix(attn(res_hc)) then + mix(ffn(res_hc))
             if (env_.skip_blocks) {
                 continue;  // ablation only
             }
             timer_block_.start();
-            if (!hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, T,
-                        static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
-                !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
-                                                nullptr)) {
+            if (!hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, T)) {
                 return fail("hyper-connection attn mix failed");
             }
             if (L.recurrent) {
@@ -702,25 +708,21 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
                 if (!attn_layer(il, L, T, start_pos)) return false;
             }
             timer_block_.stop(t_block_);
-            if (!hc_combine(T, static_cast<const float *>(blk_), static_cast<const float *>(hcinj_))) {
-                return false;
-            }
+            hc_blk_ = static_cast<const float *>(blk_);
             if (env_.skip_ffn) {
                 continue;
             }
-            if (!hc_mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, T,
-                        static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
-                !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
-                                                nullptr)) {
+            if (!hc_mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, T)) {
                 return fail("hyper-connection ffn mix failed");
             }
             if (!moe_ffn(L, T)) {
                 return fail("moe ffn failed");
             }
-            if (!hc_combine(T, static_cast<const float *>(cur_), static_cast<const float *>(hcinj_))) {
-                return false;
-            }
+            hc_blk_ = static_cast<const float *>(cur_);
             if (!trace_dir.empty()) {
+                if (!hc_flush(T)) {
+                    return false;
+                }
                 std::vector<float> host((size_t) T * h_.hc * ne);
                 (void) hipMemcpy(host.data(), x_, host.size() * 4, hipMemcpyDeviceToHost);
                 write_f32(trace_dir + "/l_out-" + std::to_string(il) + ".f32", host);
@@ -737,7 +739,10 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
         }
         // MTP (#573): the trunk's final hyper-connection residual is the h the
         // block pairs with the next tokens.
-        if (mtp_ && hipMemcpy(mtp_hlast_, x_, (size_t) T * h_.hc * ne * 4,
+        if (mtp_ && !hc_flush(T)) {
+            return false;
+        }
+        if (mtp_ && hipMemcpy(static_cast<float *>(mtp_h_) + h_.hc * ne, x_, (size_t) T * h_.hc * ne * 4,
                               hipMemcpyDeviceToDevice) != hipSuccess) {
             return fail("mtp h failed");
         }
@@ -869,7 +874,7 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
     // MTP (#124): the h_p the block pairs with the next tokens, every row.
     if (mtp_) {
         if (!omph::kernels::rms_norm(static_cast<const float *>(x_), out_norm_,
-                                     static_cast<float *>(mtp_hlast_), T, ne, (float) h_.eps,
+                                     static_cast<float *>(mtp_h_) + ne, T, ne, (float) h_.eps,
                                      1.0f, nullptr)) {
             return fail("mtp h failed");
         }
@@ -909,26 +914,44 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
     return true;
 }
 
+// The head's logits of T <= kHeadRows rows of x16 into logits_, each row the
+// decode's GEMV result bit for bit: 5..16 tokens in one read of the head
+// (#244), else four at a time (Q4_K) or one launch per row (#496).
+bool Runner::head_rows(const void * x16, const int64_t T) {
+    const int64_t ne = h_.n_embd;
+    const int64_t nv = h_.n_vocab;
+    const uint32_t ht = head_.gemv->type;
+    if ((ht != 12 || T > 4) &&
+        omph::kernels::gemv_tokens(ht, head_.dev, x16, static_cast<float *>(logits_), nv, ne, (int) T, nullptr)) {
+        return true;
+    }
+    for (int64_t t0 = 0, n = 0; t0 < T; t0 += n) {
+        n = ht == 12 ? std::min<int64_t>(4, T - t0) : 1;
+        const uint8_t * x = static_cast<const uint8_t *>(x16) + t0 * ne * 2;
+        float * y = static_cast<float *>(logits_) + t0 * nv;
+        if (!(n > 1 ? omph::kernels::gemv_multi(12, head_.dev, x, y, nv, ne, (int) n, nullptr)
+                    : gemv_one(ht, head_.dev, x, y, nv, ne, nullptr))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Final norm and lm_head of the T rows in h16_, into `logits` on the host
 // (or, with `greedy` on a single-token GEMV step, only the argmax). Returns
 // once the results are on the host.
 bool Runner::lm_head(const int64_t T, std::vector<float> & logits, int32_t * greedy) {
     const int64_t ne = h_.n_embd;
-    // The fast paths (the device argmax of a decode step, four verification rows
-    // per weight read) are written for a Q4_K head, GGUF type 12; any other type
-    // goes through head_chunked, which dequantizes 32768 rows per vocabulary
-    // chunk on every call. Say it once instead of looking like a mystery (#315).
-    if (head_.gemv != nullptr && head_.gemv->type != 12 && !head_type_warned_) {
+    // A head type without a GEMV goes through head_chunked, which dequantizes
+    // 32768 rows per vocabulary chunk on every call. Say it once instead of
+    // looking like a mystery (#315).
+    if (head_.gemv != nullptr && !has_gemv_type(head_.gemv->type) && !head_type_warned_) {
         head_type_warned_ = true;
-        std::fprintf(stderr,
-                     "lm_head: type %u takes the chunked f16 path (the fast paths are for Q4_K)\n",
-                     head_.gemv->type);
+        std::fprintf(stderr, "lm_head: type %u takes the chunked f16 path (no GEMV for it)\n", head_.gemv->type);
     }
     if (h_.qwen4()) {
         // the final hyper-connection mix *is* the output norm (#573)
-        if (!hc_head_mix(T, static_cast<float *>(cur_)) ||
-            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(cur_), h16_, T * ne,
-                                            nullptr)) {
+        if (!hc_mix(hc_head_norm_, hc_head_down_, hc_head_up_, nullptr, T)) {
             return fail("output head failed");
         }
     } else if (!omph::kernels::rms_norm(static_cast<const float *>(x_), out_norm_,
@@ -974,40 +997,14 @@ bool Runner::lm_head(const int64_t T, std::vector<float> & logits, int32_t * gre
         return head_chunked(xlast, 1, logits.data());
     }
     logits.resize((size_t) T * h_.n_vocab);
-    // Small-batch head: for a Q4_K head with 2+ tokens, run four tokens per
-    // weight read instead of materializing f16 (PLAN.md §10.1's N = 1..5),
-    // kHeadRows (a multiple of 4) rows at a time into logits_, then out.
+    // Small-batch head: a few tokens per weight read instead of materializing
+    // f16 (PLAN.md §10.1's N = 1..5), kHeadRows rows at a time into logits_.
     // A verification (#122, #126): every row's greedy token on the device, 8
     // bytes per row back instead of 1 MB of logits.
     if (verifying_ && verify_argmax_ != nullptr && use_gemv_ && T <= kVerifyRowsMax &&
         head_.gemv != nullptr && has_gemv_type(head_.gemv->type)) {
-        const uint32_t ht = head_.gemv->type;
-        // 5..16 tokens: one read of the 682 MB head (#244); fewer: four at a time.
-        // Another tile type (the second model's Q6_K head, #496): its 1..16-token
-        // tile GEMV, else one launch per row - either way each row is the
-        // decode's GEMV result, never the chunked f16 path (~10 ms a verification)
-        bool one = (ht != 12 || T > 4) && omph::kernels::gemv_tokens(ht, head_.dev, h16_,
-                                                                     static_cast<float *>(logits_),
-                                                                     h_.n_vocab, ne, (int) T, nullptr);
-        for (int64_t t = 0; t < T && !one && ht != 12; ++t) {
-            if (!gemv_one(ht, head_.dev, static_cast<const uint8_t *>(h16_) + t * ne * 2,
-                          static_cast<float *>(logits_) + t * h_.n_vocab, h_.n_vocab, ne, nullptr)) {
-                return fail("lm_head (verify) failed");
-            }
-        }
-        one = one || ht != 12;
-        for (int64_t t0 = 0; t0 < T && !one;) {
-            const int64_t n = std::min<int64_t>(4, T - t0);
-            const uint8_t * x = static_cast<const uint8_t *>(h16_) + t0 * ne * 2;
-            float * y = static_cast<float *>(logits_) + t0 * h_.n_vocab;
-            const bool ok = n > 1 ? omph::kernels::gemv_multi(12, head_.dev, x, y, h_.n_vocab, ne,
-                                                              (int) n, nullptr)
-                                  : omph::kernels::gemv_q4k(head_.dev, x, y, h_.n_vocab, ne,
-                                                            nullptr);
-            if (!ok) {
-                return fail("lm_head (verify) failed");
-            }
-            t0 += n;
+        if (!head_rows(h16_, T)) {
+            return fail("lm_head (verify) failed");
         }
         auto * keys = static_cast<unsigned long long *>(spec_keys_);
         for (int64_t t = 0; t < T; ++t) {
@@ -1027,22 +1024,11 @@ bool Runner::lm_head(const int64_t T, std::vector<float> & logits, int32_t * gre
         logits.clear();
         return true;
     }
-    if (gemv_path(T) && head_.gemv != nullptr && head_.gemv->type == 12) {
+    if (gemv_path(T) && head_.gemv != nullptr && has_gemv_type(head_.gemv->type)) {
         for (int64_t r0 = 0; r0 < T; r0 += kHeadRows) {
             const int64_t rows = std::min<int64_t>(kHeadRows, T - r0);
-            for (int64_t t0 = 0; t0 < rows;) {
-                const int64_t n = std::min<int64_t>(4, rows - t0);
-                const uint8_t * x = static_cast<const uint8_t *>(h16_) + (r0 + t0) * ne * 2;
-                float * y = static_cast<float *>(logits_) + t0 * h_.n_vocab;
-                // up to four tokens per read of the 682 MB head (#126)
-                const bool ok =
-                    n > 1 ? omph::kernels::gemv_multi(12, head_.dev, x, y, h_.n_vocab, ne, (int) n,
-                                                      nullptr)
-                          : omph::kernels::gemv_q4k(head_.dev, x, y, h_.n_vocab, ne, nullptr);
-                t0 += n;
-                if (!ok) {
-                    return fail("lm_head batch4 failed");
-                }
+            if (!head_rows(static_cast<const uint8_t *>(h16_) + r0 * ne * 2, rows)) {
+                return fail("lm_head (rows) failed");
             }
             if (!copy_logits(logits.data() + r0 * h_.n_vocab, rows)) {
                 return false;

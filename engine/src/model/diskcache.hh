@@ -31,7 +31,7 @@ namespace omph::model {
 class DiskCache {
 public:
     static constexpr uint32_t kMagic = 0x31434d4fu;  // "OMC1"
-    static constexpr uint32_t kVersion = 3;
+    static constexpr uint32_t kVersion = 4;  // 4: Qwen4's pooled keys in f16 (#578)
     static constexpr size_t kHeaderBytes = 4 + 4 + 8 + 8 + 8;  // magic, version, n, bytes, FNV-1a 64
 
     struct Entry {

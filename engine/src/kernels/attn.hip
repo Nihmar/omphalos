@@ -2,6 +2,7 @@
 // RoPE, Hadamard rotation, quantized KV writer) and the GQA-grouped flash
 // attention over either cache (PLAN.md §10.4, §13).
 #include "kernels/attn.hh"
+#include "kernels/qsa.hh"
 #include "kernels/shapes.hh"
 
 #include <hip/hip_fp16.h>
@@ -249,6 +250,7 @@ struct KvArgs {
     long long kbase;  // cache position of the quantized buffers' row 0 (#409)
     const unsigned long long * qsa;  // QSA block bitmap per query (#573)
     long long qsa_stride;
+    const unsigned long long * qsa_union;  // per prefill workgroup: the OR of its queries' rows (#578)
 };
 
 // Is key `pos` selected for the call's query `t`? (dense when qsa is null)
@@ -258,6 +260,21 @@ __device__ inline bool qsa_sel(const KvArgs & kv, const long long t, const long 
     }
     const long long b = pos >> 2;  // a QSA block is `compress_ratio` = 4 positions
     return (kv.qsa[t * kv.qsa_stride + (b >> 6)] >> (b & 63)) & 1ull;
+}
+
+// The first 32-key tile from `kt` on with a selected block (#578): 8 blocks, one
+// byte of the workgroup's union row. A tile no query selects would only add
+// zero weights, so skipping it leaves every bit of the result as it was.
+__device__ inline long long fa_next_tile(const unsigned long long * un, long long kt, const long long n_tiles) {
+    while (kt < n_tiles) {
+        const unsigned long long w = un[kt >> 3] >> ((kt & 7) * 8);
+        if (w != 0) {
+            const long long at = kt + (__ffsll((long long) w) - 1) / 8;
+            return at < n_tiles ? at : n_tiles;
+        }
+        kt = (kt | 7) + 1;
+    }
+    return n_tiles;
 }
 
 // Dimensions [16c, 16c + 16) of the K row of position p for KV head kvh, as one
@@ -712,7 +729,8 @@ __device__ inline void fa_stage_v(const KvArgs & kv, _Float16 * vb, const long l
 
 // grid: (ceil(tokens / 32), nkv); 32 * (G * RT + kFaProd) threads. Scores are in log2 units (q is
 // prescaled by scale * log2(e)): with one split the merge only divides by l.
-template <bool Q8, int ABL, int RT = kFaRowTiles, int G = kGqaGroup>
+// QSA (#573, #578): the key tiles are those a query of the workgroup selected.
+template <bool Q8, int ABL, int RT = kFaRowTiles, int G = kGqaGroup, bool QSA = false>
 __global__ __launch_bounds__(32 * (G * RT + kFaProd)) void attention_wmma_kernel(
     const float * __restrict__ q, const KvArgs kv, float * __restrict__ work,
     const long long tokens, const long long seq, const int nh, const int nkv,
@@ -741,36 +759,55 @@ __global__ __launch_bounds__(32 * (G * RT + kFaProd)) void attention_wmma_kernel
     // query are masked out entirely (corr 1, P 0: its rows are unchanged)
     const long long n_keys = seq - tokens + (tokens - wg0 < (kFaTokens * RT) ? tokens : wg0 + (kFaTokens * RT));
     const long long n_tiles = (n_keys + kFaKeys - 1) / kFaKeys;
+    const unsigned long long * un = nullptr;
+    long long first = 0;
+    if constexpr (QSA) {
+        un = kv.qsa_union + (long long) blockIdx.x * kv.qsa_stride;
+        first = fa_next_tile(un, 0, n_tiles);
+    }
     if (prod) {  // the staging waves' own loop: the same barriers as the computing waves'
         if constexpr ((ABL & 1) == 0) {
-            fa_stage_k<Q8, ABL>(kv, ks, 0, n_keys, kvh, nkv, seq, ptid);
+            fa_stage_k<Q8, ABL>(kv, ks, first * kFaKeys, n_keys, kvh, nkv, seq, ptid);
         }
         if constexpr ((ABL & 2) == 0) {
-            fa_stage_v<Q8>(kv, vt[0], 0, n_keys, kvh, nkv, seq, ptid);
+            fa_stage_v<Q8>(kv, vt[0], first * kFaKeys, n_keys, kvh, nkv, seq, ptid);
         }
         __syncthreads();
-        const auto ptile = [&](const long long kt, _Float16 * vnext) {
-            const long long s1 = (kt + 1) * kFaKeys;
+        // kn: the tile after this one
+        const auto ptile = [&](const long long kn, _Float16 * vnext) {
+            const long long s1 = kn * kFaKeys;
             if constexpr ((ABL & 2) == 0) {
-                if (kt + 1 < n_tiles) {
+                if (kn < n_tiles) {
                     fa_stage_v<Q8>(kv, vnext, s1, n_keys, kvh, nkv, seq, ptid);
                 }
             }
             __syncthreads();  // K(kt) consumed
             if constexpr ((ABL & 1) == 0) {
-                if (kt + 1 < n_tiles) {
+                if (kn < n_tiles) {
                     fa_stage_k<Q8, ABL>(kv, ks, s1, n_keys, kvh, nkv, seq, ptid);
                 }
             }
             __syncthreads();  // K(kt + 1), V(kt + 1) staged; V(kt) consumed
         };
+        if constexpr (QSA) {
+            for (long long kt = first; kt < n_tiles;) {
+                kt = fa_next_tile(un, kt + 1, n_tiles);
+                ptile(kt, vt[1]);
+                if (kt >= n_tiles) {
+                    break;
+                }
+                kt = fa_next_tile(un, kt + 1, n_tiles);
+                ptile(kt, vt[0]);
+            }
+            return;
+        }
         long long kt = 0;
         for (; kt + 1 < n_tiles; kt += 2) {
-            ptile(kt, vt[1]);
-            ptile(kt + 1, vt[0]);
+            ptile(kt + 1, vt[1]);
+            ptile(kt + 2, vt[0]);
         }
         if (kt < n_tiles) {
-            ptile(kt, vt[1]);
+            ptile(kt + 1, vt[1]);
         }
         return;
     }
@@ -837,10 +874,14 @@ __global__ __launch_bounds__(32 * (G * RT + kFaProd)) void attention_wmma_kernel
         }
         // causal mask (none on a tile every query of the row tile sees in full)
         // and the online softmax of the lane's token
-        const bool open = kv.qsa == nullptr && nt == kFaTokens && s0 + kFaKeys - 1 <= qpos0;
+        const bool open = !QSA && nt == kFaTokens && s0 + kFaKeys - 1 <= qpos0;
         const int rel = (int) (qpos0 - s0) + tr - hk;  // key jt * 16 + hk + v visible iff jt * 16 + v <= rel
         const bool row_in = tr < nt;
-        const long long qrow = t0 + tr;  // this lane's query in the call (#573)
+        // this lane's query: its selection of the tile's 8 blocks of 4 keys (#573)
+        unsigned sel = 0;
+        if constexpr (QSA) {
+            sel = row_in ? reinterpret_cast<const uint8_t *>(kv.qsa + (t0 + tr) * kv.qsa_stride)[kt] >> (hk >> 2) : 0u;
+        }
         float mx = -INFINITY;
         if constexpr ((ABL & 8) == 0) {
 #pragma unroll
@@ -848,8 +889,7 @@ __global__ __launch_bounds__(32 * (G * RT + kFaProd)) void attention_wmma_kernel
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
                 const bool vis = open || (row_in && jt * 16 + v <= rel);
-                const long long key = s0 + jt * 16 + hk + v;
-                const float x = vis && qsa_sel(kv, qrow, key) ? st[jt][v] : -INFINITY;
+                const float x = vis && (!QSA || ((sel >> (jt * 4 + (v >> 2))) & 1u)) ? st[jt][v] : -INFINITY;
                 st[jt][v] = x;
                 mx = fmaxf(mx, x);
             }
@@ -919,13 +959,25 @@ __global__ __launch_bounds__(32 * (G * RT + kFaProd)) void attention_wmma_kernel
         }
         __syncthreads();  // K(kt + 1), V(kt + 1) staged; V(kt) consumed
     };
-    long long kt = 0;
-    for (; kt + 1 < n_tiles; kt += 2) {
-        tile(kt, vt[0]);
-        tile(kt + 1, vt[1]);
-    }
-    if (kt < n_tiles) {
-        tile(kt, vt[0]);
+    if constexpr (QSA) {
+        for (long long kt = first; kt < n_tiles;) {
+            tile(kt, vt[0]);
+            kt = fa_next_tile(un, kt + 1, n_tiles);
+            if (kt >= n_tiles) {
+                break;
+            }
+            tile(kt, vt[1]);
+            kt = fa_next_tile(un, kt + 1, n_tiles);
+        }
+    } else {
+        long long kt = 0;
+        for (; kt + 1 < n_tiles; kt += 2) {
+            tile(kt, vt[0]);
+            tile(kt + 1, vt[1]);
+        }
+        if (kt < n_tiles) {
+            tile(kt, vt[0]);
+        }
     }
     // the partial of each (token, head), splits = 1: m, l, acc[hd]; the lane's
     // token, dims j * 16 + hk .. + 7 (8-byte aligned: the rows are 258 floats)
@@ -1093,7 +1145,21 @@ __global__ __launch_bounds__(kDcThreads) void attention_dec_kernel(
     const long long w_lo = qpos0 - kv.window + 1;  // token t reads from w_lo + t on
     const long long w_hi = qpos0 + nt - kv.window;
     _Float16 * pw = ps[0];
+    unsigned long long any = 0;  // QSA: the blocks of 16 tiles that any query selected (#578)
     for (long long kt = kt0; kt < kt1; ++kt) {
+        if (kv.qsa != nullptr) {
+            // a tile (4 blocks) nobody selected adds zero weights only: skipped,
+            // the result's bits unchanged
+            if (kt == kt0 || (kt & 15) == 0) {
+                any = 0;
+                for (int t = 0; t < nt; ++t) {
+                    any |= kv.qsa[t * kv.qsa_stride + (kt >> 4)];
+                }
+            }
+            if (((any >> ((kt & 15) * 4)) & 15ull) == 0) {
+                continue;
+            }
+        }
         const long long s0 = kt * kDcKeys;
         const bool edge = Q8 && kv.k16 != nullptr && w_hi > w_lo && s0 < w_hi && s0 + kDcKeys > w_lo;
         const int passes = edge ? nt : 1;
@@ -1416,6 +1482,22 @@ hipError_t fa_launch_rt(const dim3 & fgrid, hipStream_t stream, const float * q,
                         float * w, const long long tokens, const long long seq, const int nh,
                         const int nkv, const float scale) {
     constexpr unsigned threads = 32 * (G * RT + kFaProd);
+    if (args.qsa != nullptr) {
+        // qwen4exp (#573): 8 query heads per KV head only
+        if constexpr (G == kGqaGroupMoe) {
+            const long long words = ((seq + 3) / 4 + 63) / 64;
+            if (args.qsa_union == nullptr ||
+                !qsa_union(reinterpret_cast<const uint64_t *>(args.qsa),
+                           reinterpret_cast<uint64_t *>(const_cast<unsigned long long *>(args.qsa_union)), tokens,
+                           args.qsa_stride, words, kFaTokens * RT, stream)) {
+                return hipErrorInvalidValue;
+            }
+            attention_wmma_kernel<Q8, 0, RT, G, true><<<fgrid, threads, 0, stream>>>(q, args, w, tokens, seq, nh, nkv,
+                                                                                    scale);
+            return hipGetLastError();
+        }
+        return hipErrorInvalidValue;
+    }
     switch (g_fa_abl) {
         case 1: attention_wmma_kernel<Q8, 1, RT, G><<<fgrid, threads, 0, stream>>>(q, args, w, tokens, seq, nh, nkv, scale); break;
         case 2: attention_wmma_kernel<Q8, 2, RT, G><<<fgrid, threads, 0, stream>>>(q, args, w, tokens, seq, nh, nkv, scale); break;
@@ -1528,7 +1610,8 @@ bool attention_gqa_range_impl(const float * q, const KvCache & kv, const float *
                       kv.k_q4,
                       kv.kbase,
                       reinterpret_cast<const unsigned long long *>(kv.qsa),
-                      kv.qsa_stride};
+                      kv.qsa_stride,
+                      reinterpret_cast<const unsigned long long *>(kv.qsa_union)};
     // every query its own window when the ring holds them all (#161)
     const bool per_query = tokens <= kKvRingExtra + 1 && kv.ring >= kv.window + kKvRingExtra;
     auto * w = static_cast<float *>(work);

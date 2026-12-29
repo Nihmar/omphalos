@@ -263,10 +263,10 @@ Both quants are two-shard GGUFs; the engine reads them by shard.
 |---|---:|---:|
 | the GGUF (2 shards) | 22.04 GiB | 18.03 GiB |
 | the `.omph` | 32.77 GiB | 28.76 GiB |
-| weights in VRAM | 14.48 GiB | 14.66 GiB |
-| experts pinned in host RAM | 9.02 GiB | 4.52 GiB |
-| experts resident per layer (of 256) | 166 | 211 |
-| VRAM after load, a 12,429-token context | 15,608 MiB | 15,380 MiB |
+| weights in VRAM | 14.48 GiB | 14.54 GiB |
+| experts pinned in host RAM | 9.02 GiB | 4.64 GiB |
+| experts resident per layer (of 256) | 165 | 209 |
+| VRAM after load, a 12,429-token context | 15,466 MiB | 15,530 MiB |
 
 The `.omph` is bigger than this machine's RAM, so it is read the way the second
 model's is: the PLE table never goes to VRAM and is gathered row by row with
@@ -292,20 +292,24 @@ that is chosen.
 
 ### Measured
 
-Greedy, the default KV mix, desktop active. `bench/results/qwen4-launch-576.txt`
-and `bench/results/qwen4-context-576.txt` have the conditions and every row;
-every decode and prefill cell is one warm `omph-run`, the context table
-`tools/check_max_context.py` (the page cache is the caveat at the end).
+Greedy, the default KV mix, desktop active. `bench/results/qwen4-speed-578.txt`
+has the conditions, every row and what each change of #578 brought (the numbers
+before it: `qwen4-launch-576.txt`, `qwen4-context-576.txt`); every decode and
+prefill cell is one warm `omph-run`, the 128,000-token and longer rows and the context table
+`tools/check_max_context.py` without the n-gram drafts (the page cache is the
+caveat at the end).
 
 What a step costs:
 
 | | ms/token | rate |
 |---|---:|---:|
-| decode, 512-token context | 13.5 | 74 t/s (plain: 18.4) |
-| decode, 12,429-token context | 19.6 | 51 t/s (plain: 23.1) |
-| decode, 32,768-token context | 17.3-18.1 | 55-58 t/s |
-| decode, 200,000-token context | 42.3 | 23.7 t/s |
-| decode, 250,000-token context | 63.4 | 15.8 t/s |
+| decode, 512-token context | 11.8 | 85 t/s (plain: 15.9) |
+| decode, 12,429-token context | 13.7 | 73 t/s (plain: 17.5) |
+| decode, 32,768-token context | 13.1-13.8 | 72-76 t/s |
+| decode, 128,000-token context | 16.0 | 63 t/s (plain: 20.4) |
+| decode, 200,000-token context | 18.0 | 56 t/s (plain: 20.7) |
+| decode, 250,000-token context | 18.6 | 54 t/s |
+| decode, 500,000-token context | 18.8 | 53 t/s (every draft accepted: a best case) |
 | a 512-token prefill | 0.39 s | 1301 t/s, warm file pages |
 
 Prefill of a fresh prompt, by chunk:
@@ -313,16 +317,16 @@ Prefill of a fresh prompt, by chunk:
 | prompt tokens | `--chunk 512` | `--chunk 2048` |
 |---|---:|---:|
 | 512 | 1301 t/s | |
-| 12,429 | 1110 t/s | |
-| 32,768 | 960 t/s | 1250 t/s |
-| 200,000 | 321 t/s | 380 t/s |
-| 250,000 | | 326 t/s |
+| 12,429 | 1353 t/s | |
+| 32,768 | 1315 t/s | 1954 t/s |
+| 128,000 | | 1617 t/s |
+| 200,000 | | 1513 t/s |
+| 250,000 | | 1444 t/s |
+| 500,000 | | 1219 t/s |
 
-The bigger chunk costs activation VRAM - 12 experts per layer leave the card for
-host RAM at 32k - and still wins on this model: +30 % prefill and -4.6 % decode
-at 32k, +18 % prefill at 200k (the 32k pair is the clean comparison: both runs
-warm). At 200k the expert cache is already the binding constraint, so the chunk
-buys less.
+The bigger chunk costs activation VRAM - 7 experts per layer leave the card for
+host RAM at 32k - and wins on this model: +49 % prefill at 32k, for 0.8 ms/token
+of decode.
 
 ### The context it allows
 
@@ -331,18 +335,20 @@ The card, the desktop included, greedy, one MTP draft per step
 
 | `--ctx` | prompt + generated | VRAM after load | VRAM peak | GTT peak | prefill | decode |
 |---|---:|---:|---:|---:|---:|---:|
-| 202,752 | 200,000 + 128 | 16,062 MiB | 16,126 MiB | 125 MiB | 321 t/s (622 s) | 24.6 t/s |
-| 202,752, `--chunk 2048` | 200,000 + 128 | 16,133 MiB | 16,189 MiB | 636 MiB | 380 t/s (526 s) | 23.7 t/s |
-| 262,144, `--chunk 2048` | 250,000 + 64 | 16,178 MiB | 16,218 MiB | 610 MiB | 326 t/s (766 s) | 15.8 t/s |
+| 131,072, `--chunk 2048` | 128,000 + 128 | 15,933 MiB | 15,974 MiB | 232 MiB | 1617 t/s (79 s) | 63 t/s |
+| 202,752, `--chunk 2048` | 200,000 + 128 | 15,801 MiB | 15,840 MiB | 336 MiB | 1513 t/s (132 s) | 56 t/s |
+| the same, `OMPH_KV_K4=1` | 200,000 + 128 | 15,829 MiB | 15,874 MiB | 338 MiB | 1509 t/s (133 s) | 57 t/s |
+| 262,144, `--chunk 2048` | 250,000 + 64 | 15,845 MiB | 15,887 MiB | 338 MiB | 1444 t/s (173 s) | 54 t/s |
+| 524,288, `--chunk 2048` | 500,000 + 64 | 15,949 MiB | 15,999 MiB | 262 MiB | 1219 t/s (410 s) | 53 t/s |
 
 **202,752 tokens is the capacity the server is started with**: a 200,000-token
-prompt plus its answer fits with 178 MiB of VRAM to spare, and nothing is pushed
-to GTT (which peaked at 125 MiB against 91 idle). The 25 % more the card does
-hold - 262,144, where a 250,000-token prompt was answered with 86 MiB of VRAM
-left - costs 14 % of the prefill and 40 % of the decode: the KV reserve comes
-out of the expert cache, and 13 fewer experts per layer read from host RAM is
-the whole difference. A cold start reads the file back before it serves one
-token, which is 71 s here.
+prompt plus its answer fits with 464 MiB of VRAM to spare, and nothing is pushed
+to GTT (which does not move from its idle value). The whole 262,144
+runs too: a 250,000-token prompt was answered with 417 MiB of VRAM left, 5 % less
+prefill and 3 % less decode speed than the 200,000-token one. So does 524,288
+(the file declares 1,048,576): the speed is measured there, the quality of the
+answers is not.
+A cold start reads the file back before it serves one token, which is 71 s here.
 
 ### Against llama.cpp
 
@@ -350,23 +356,25 @@ Same card, same file, the reference `8ebee8b` (`llama-bench -ngl 99 -ncmoe 16 -t
 -p 512 -n 128 -r 3 -fa on`, 16 layers' experts on the CPU - the minimum that
 fits 16 GB): **pp512 174.3 +- 84.8 t/s, tg128 30.1 +- 2.6 t/s**. The engine's
 experts are pinned host memory the GPU reads over PCIe, so its prefill keeps
-using the card (1,110 t/s at 12k against 174 at 512 here) and its decode is
-74 t/s at a short context, 24.6 at 200k.
+using the card (1,353 t/s at 12k against 174 at 512 here) and its decode is
+85 t/s at a short context, 56 at 200k.
 
 ### Correctness
 
 | check | result |
 |---|---|
-| last-token logits against llama.cpp `8ebee8b`, UD-Q4_K_M | 5 tokens KL 0.0116 / top-1 100 %; 52 tokens KL 0.0082 / 98.1 %; 12,429 tokens with QSA active KL **0.001135** / 100 % |
-| the same, UD-Q3_K_XL | 52 tokens KL 0.0060 / 100 % |
+| last-token logits against llama.cpp `8ebee8b`, UD-Q4_K_M | 5 tokens KL 0.0116 / top-1 100 %; 52 tokens KL 0.0082 / 98.1 %; 12,429 tokens with QSA active KL **0.001103** / 100 % |
+| the same, UD-Q3_K_XL | 52 tokens KL 0.0057 / 100 % |
 | the tokenizer against `llama-tokenize` | 85 cases x 2 modes, 207,875 tokens, 0 differences |
 | the Qwen4 chat template against the GGUF's jinja2 | 27 requests, 0 byte mismatches; 18 token-id comparisons |
 | saved conversations and checkpoints (QSA pooled keys, PLE conv history) | restored, identical answers (#573) |
+| speculative against plain greedy (`tools/check_spec_identity.py`) | the same text on 7 of 7 prompts, up to 11k tokens (#578) |
+| the server (`tools/check_server.py`): reasoning, tool calls and the turn after them, streaming | passes (#578) |
 
 Two notes on those numbers. The MTP drafter is one draft per step on this model
-(the engine's per-model default, #496): K = 3 measured 16.9 ms against 13.5 at a
-512-token context and 21.6 against 19.6 at 12k, the opposite of the K = 3 rows
-in #573 - a verification of 4 rows reads up to 32 experts, and once the card
+(the engine's per-model default, #496): two drafts measured 13.5 ms against 12.8
+at 3k (#578), and before that three 16.9 against 13.5 at a 512-token context and
+21.6 against 19.6 at 12k, the opposite of the K = 3 rows in #573 - a verification of 4 rows reads up to 32 experts, and once the card
 cannot keep every expert resident those reads dominate. And a **fresh process'
 first prompt** pays the file: the `.omph` is 32.8 GiB on a 31 GiB machine and the
 weight pages are dropped as they are read, so a 512-token prefill that takes
@@ -533,11 +541,50 @@ dropped in silence ([#284](https://github.com/Nihmar/omphalos/issues/284)).
 | `stream` | SSE `chat.completion.chunk` / `text_completion` events |
 | `stream_options.include_usage` | adds a final chunk with the `usage` object |
 | `n` | must be `1` (the engine serves one sequence) |
+| `response_format` | chat only: `{"type": "text"}` (free text), `{"type": "json_object"}` (any JSON object) or `{"type": "json_schema", "json_schema": {"name", "strict", "schema"}}`. See [Constrained JSON](#constrained-json) below |
 | `logit_bias` | refused: not implemented. Send `{}` or nothing |
 | `image_url` parts | `data:` URLs only (`data:image/png;base64,...`), one per image item; `--mmproj` is required and its `<|image_pad|>` placeholder must line up with the images. Audio, video and file parts are refused |
 | `prompt` | `/v1/completions`: a string, token ids, or a batch of one -- no chat template, so no reasoning split |
 | `add_generation_prompt` | ignored for chat: the server always appends the assistant's turn (that is what a chat request means here) |
 | `echo` | `/v1/completions`: prepend the prompt to `choices[0].text` |
+
+#### Constrained JSON
+
+With `response_format` the answer is decoded under a grammar: every token must
+continue a JSON text that conforms to the schema (`strict` or not), and the
+generation stops, with `finish_reason` `stop`, when the JSON is complete.
+Drafts keep working: one that breaks the grammar is rejected. With thinking on,
+the reasoning is free and the constraint starts after `</think>`; with
+`enable_thinking: false` it starts at the first token.
+
+The schema subset: `object` (`properties`, `required`,
+`additionalProperties: false`), `array` (`items`, `maxItems`), `string`,
+`integer`, `number`, `boolean`, `null`, an `enum` of strings with or without
+`type`, and `{}` for any value, nested freely. `title`, `description`,
+`default`, `examples`, `$schema` and `$comment` are accepted and constrain
+nothing. Any other keyword (`minItems`, `pattern`, `anyOf`, `$ref`, a list of
+types, ...) is a 400 that names it.
+
+What to know when using it:
+
+- Keys come out in the order of `properties`, each at most once; keys not in
+  `required` may be left out, and unlisted keys are never written.
+- The schema is **not** added to the prompt: describe the wanted answer there
+  too, the grammar only forbids what does not fit.
+- `max_tokens`, a `stop` string or a full context can still cut the answer
+  short, and then it is not whole JSON (`finish_reason` is `length` for the
+  first and the last).
+- The grammar cannot repair what the model meant: told nothing about JSON, a
+  model may close a string at a quotation mark it forgot to escape, or write
+  `547,000` where the grammar reads `547` and a comma. Asking for JSON in the
+  prompt avoids most of it.
+- To keep a model from looping, whitespace is limited to what a serializer
+  writes, integers and fractions to 18 digits, exponents to 2.
+- It cannot be combined with `tools` (400), unless `tool_choice` is `"none"`.
+
+On the 27B a constrained answer takes the same time as the free one when greedy
+and 1.2-1.4 % more at temperature 0.3, with MTP and with DFlash2
+(`bench/results/json-constraint.txt`).
 
 #### Web UI
 

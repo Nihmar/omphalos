@@ -218,6 +218,11 @@ public:
     // decode step's values bit for bit) and `argmax` stays empty.
     bool verify(const std::vector<int32_t> & toks, int64_t pos0, std::vector<int32_t> & argmax,
                 std::vector<float> * logits = nullptr);
+    // Row `t` of the logits the last greedy verification (or, with t = 0, the
+    // last single-token greedy forward) took its argmax from, to the host: 1 MB,
+    // for the constrained row whose device argmax is not a legal token. Valid
+    // until the next call that computes logits.
+    bool greedy_row(int64_t t, std::vector<float> & row);
     // Keeps the first `accepted` (1 .. T) tokens of the last verification:
     // swaps in the advanced states when all are kept, else replays the kept
     // prefix onto the old ones and restores the FP16-ring slots of the rest.
@@ -293,6 +298,7 @@ private:
     // (or, with `greedy` on a single-token GEMV step, only the argmax). Returns
     // once the results are on the host.
     bool lm_head(const int64_t T, std::vector<float> & logits, int32_t * greedy);
+    bool head_rows(const void * x16, int64_t T);
 
     // The first `rows` rows of logits_ to the host (synchronous).
     bool copy_logits(float * dst, const int64_t rows);
@@ -329,20 +335,18 @@ private:
 
     // --- qwen4exp (#573) ---
     // One hyper-connection mix: xn = grouped_norm(res, gamma); lo = silu(down
-    // @ xn / hc); gate = up @ lo; mixed = mean over the streams of
-    // xn * sigmoid(gate); inj = inject @ xn / hc. `mixed` is T x ne, `inj` T x hc.
-    bool hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject,
-                const int64_t T, float * mixed, float * inj);
-    // res[t, s*ne + d] += blk[t*ne + d] * 2 * sigmoid(inj[t*hc + s]).
-    bool hc_combine(const int64_t T, const float * blk, const float * inj);
+    // @ xn / hc); gate = up @ lo; h16_ + h16lo_ = mean over the streams of
+    // xn * sigmoid(gate); hcinj_ = inject @ xn / hc.
+    bool hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject, int64_t T);
+    // x_[t, s*ne + d] += hc_blk_[t*ne + d] * 2 * sigmoid(hcinj_[t*hc + s]).
+    // Lazy: hc_mix or hc_flush does it.
+    const float * hc_blk_ = nullptr;
+    bool hc_flush(int64_t T);
     // The per-layer embedding of layer il: res_hc += gated + conv(gated).
-    bool ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0,
-                   const std::vector<int32_t> & toks);
-    // The final hyper-connection head (the output norm), into `mixed` (T x ne).
-    bool hc_head_mix(const int64_t T, float * mixed);
+    bool ple_layer(const LayerWeights & L, int64_t T, int64_t pos0, const int32_t * toks, int64_t at);
     // The PLE table's rows for this forward, dequantized into ple_emb (T x
     // n_heads*head_dim).
-    bool ple_gather(const std::vector<int32_t> & toks, int64_t T, int64_t pos0);
+    bool ple_gather(const int32_t * toks, int64_t T, int64_t pos0, int64_t at);
     // The PLE conv history: reset at a new sequence, roll back after a
     // verification (the padded buffer still holds its rows).
     void ple_reset();
@@ -566,11 +570,13 @@ private:
     const float * hc_head_norm_ = nullptr;
     Mat hc_head_down_, hc_head_up_;
     // Hyper-connection scratch (the mix's lo / gate), allocated at load.
-    void * xn_ = nullptr;      // T x hc*ne: the grouped norm
-    void * hcg_ = nullptr;     // T x hc*ne: the up projection's gate
-    void * hclo_ = nullptr;    // T x hc_low_rank
+    // One residual row is hc*ne values, so the mixes run kHcRows tokens at a
+    // time instead of holding a 2048-token chunk's 80 KB per token (#578).
+    static constexpr int64_t kHcRows = 512;
+    void * xn_ = nullptr;      // (ple_hist_ + kHcRows) x hc*ne: the grouped norm, a prompt's PLE conv input
+    void * hcg_ = nullptr;     // kHcRows x hc*ne: the up projection's gate
+    void * hclo_ = nullptr;    // kHcRows x hc_low_rank
     void * hcinj_ = nullptr;   // T x hc
-    void * mixed_ = nullptr;   // T x ne: the mixed stream
     // The per-layer embedding table stays in the file (10.7 GiB): one gather
     // of n_heads rows per token, read on demand (page cache) and dequantized.
     const omph::gguf::TensorInfo * ple_tb_ = nullptr;
@@ -579,8 +585,7 @@ private:
     void * ple_host_ = nullptr;      // pinned: the gathered quantized rows
     int64_t ple_cap_rows_ = 0;       // how many rows ple_host_ holds
     std::vector<int32_t> ple_rows_;  // the table rows of this forward
-    void * hcx16_ = nullptr;         // T x hc*ne f16: the mix's input
-    void * ple_norm_ = nullptr;      // T x hc*ne: the conv input
+    void * hcx16_ = nullptr;         // kHcRows x hc*ne f16: the mix's input
     // QSA (qwen4exp's full-attention layers): a pooled key per block of
     // compress_ratio positions, the raw keys of the incomplete block, and the
     // per-query selection mask (#573).
@@ -589,11 +594,13 @@ private:
     int64_t qsa_blocks_ = 0;         // pooled blocks the context can hold
     int64_t qsa_stride_ = 0;         // 64-bit words of a mask row
     std::vector<int64_t> qsa_slot_;  // layer -> its pooled region, -1: none
-    void * qsa_pool_ = nullptr;      // qsa_layers_ x qsa_blocks_ x 128 f32
+    void * qsa_pool_ = nullptr;      // qsa_layers_ x qsa_blocks_ x 128 f16
     void * qsa_raw_ = nullptr;       // (3 + T) x 128 f32: history + this call
     void * qsa_q_ = nullptr;         // T x 4 x 128 f32: indexer queries
-    void * qsa_scores_ = nullptr;    // T x qsa_blocks_ f32
+    static constexpr int64_t kQsaGroup = 128;  // tokens scored per launch (#578)
+    void * qsa_scores_ = nullptr;    // min(T, kQsaGroup) x qsa_blocks_ f32
     void * qsa_mask_ = nullptr;      // T x qsa_stride_ u64
+    void * qsa_union_ = nullptr;     // ceil(T / 16) x qsa_stride_ u64: attention scratch (#578)
     int64_t qsa_raw_pos0_ = 0;       // position of qsa_raw_'s first row
     int64_t qsa_hist_ = 0;           // its rows before this call's keys
     // the state at the start of the forward: every layer's qsa_select reads
@@ -611,17 +618,15 @@ private:
     int64_t qsa_bak_pre_pos0_ = 0;
     int64_t qsa_bak_pre_hist_ = 0;
     int64_t qsa_bak_t_ = 0;
-    void * ple_pad_ = nullptr;       // (hist + T) x hc*ne: the conv input + history
+    void * ple_pad_ = nullptr;       // (hist + kQsaSpecRows) x hc*ne: a verification's conv input + history
     void * ple_state_ = nullptr;     // hist x hc*ne: the conv history (persistent)
-    int64_t ple_pad_rows_ = 0;       // the rows ple_pad_ holds
     int64_t ple_hist_ = 0;           // the history rows = (conv_kernel - 1) * ngram
     std::vector<int32_t> ple_prev_;  // the last n_gram-1 tokens, oldest first
     int64_t ple_prev_pos_ = -1;      // the position after the last of them
     bool ple_pending_ = false;       // a verification's PLE state awaits commit
     std::vector<int32_t> ple_pending_toks_;
     int64_t ple_pending_pos_ = 0;
-    int64_t ple_prev_token(const std::vector<int32_t> & toks, int64_t i, int64_t pos0,
-                           int64_t s) const;
+    int64_t ple_prev_token(const int32_t * toks, int64_t i, int64_t pos0, int64_t s) const;
     bool ple_allocated_ = false;
     uint32_t embd_type_ = 0;
     int64_t embd_row_bytes_ = 0;
@@ -673,8 +678,7 @@ private:
     void * mtp_ks_ = nullptr;
     void * mtp_vq_ = nullptr;
     void * mtp_vs_ = nullptr;
-    void * mtp_hlast_ = nullptr;    // output_norm(x) rows of the last forward (the h_p)
-    void * mtp_hin_ = nullptr;      // the h rows an MTP pass reads: h_{p-1} per position
+    void * mtp_h_ = nullptr;        // 1 + T h rows: h_{p-1} (from mtp_pending_), then the last forward's
     void * mtp_pending_ = nullptr;  // h of the last kept position (zeros at the start)
     void * mtp_g_ = nullptr;        // the MTP block's own normed output (chaining)
     std::vector<int32_t> last_toks_;
@@ -775,6 +779,7 @@ private:
     bool verifying_ = false;
     int64_t verify_tokens_ = 0;
     int64_t verify_pos0_ = 0;
+    std::vector<float> verify_logits_;  // ... or, without the device argmax, its rows (greedy_row)
     std::vector<int32_t> * verify_argmax_ = nullptr;  // verify(): rows' tokens from lm_head
     void * spec_keys_ = nullptr;                      // their packed argmax keys (device)
     static constexpr int64_t kVerifyRowsMax = 32;

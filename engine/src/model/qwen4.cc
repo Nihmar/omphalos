@@ -10,6 +10,7 @@
 
 #include "kernels/dequant.hh"
 #include "kernels/elementwise.hh"
+#include "kernels/gemv.hh"
 #include "kernels/qsa.hh"
 
 #include <hip/hip_fp16.h>
@@ -24,64 +25,69 @@
 
 namespace omph::model {
 
+// The mixed stream of the T rows in x_ goes to h16_ (what the rounding
+// dropped to h16lo_, which the expert router adds back, #547), the scatter
+// weights to hcinj_ unless `inject` is null.
 bool Runner::hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject,
-                    const int64_t T, float * mixed, float * inj) {
+                    const int64_t T) {
     const int64_t ne = h_.n_embd;
     const int64_t hc = h_.hc;
     const int64_t lr = h_.hc_low_rank;
     const int64_t hcd = hc * ne;
-    // xn[t, s*ne + d] = rms_norm over d of x[t, s*ne + d] * gamma[s*ne + d]
-    if (!omph::kernels::hc_norm(static_cast<const float *>(x_), gamma,
-                                static_cast<float *>(xn_), T, ne, hc, (float) h_.eps, nullptr)) {
-        return fail("hyper-connection norm failed");
+    auto * xn = static_cast<float *>(xn_);
+    const bool tiles = use_gemv_ && down.gemv != nullptr && up.gemv != nullptr && !down.gemv->gguf &&
+                       !up.gemv->gguf && !env_.skip_gemv && env_.skip_gemv_type < 0;
+    for (int64_t t0 = 0; t0 < T; t0 += kHcRows) {
+        const int64_t n = std::min(kHcRows, T - t0);
+        __half * y = static_cast<__half *>(h16_) + t0 * ne;  // holds lo (lr <= ne) until the mean
+        const float * blk = hc_blk_ != nullptr ? hc_blk_ + t0 * ne : nullptr;
+        auto * lo = static_cast<__half *>(h16lo_) + t0 * ne;
+        // x += the pending block; xn[t, s*ne + d] = rms_norm over d of x[t, s*ne + d] * gamma[s*ne + d];
+        // inj = inject @ xn / hc
+        if (!omph::kernels::hc_pre(static_cast<float *>(x_) + t0 * hcd, blk, gamma, inject,
+                                   static_cast<float *>(hcinj_) + t0 * hc, xn, hcx16_, n, ne, hc, (float) h_.eps,
+                                   nullptr)) {
+            return fail("hyper-connection norm failed");
+        }
+        // lo = silu(down @ xn / hc); gate = up @ lo; the mean over the streams of xn * sigmoid(gate)
+        bool ok = tiles && (n == 1 || gemv_path(n));
+        for (int64_t t = 0; ok && t < n; t += 16) {
+            ok = omph::kernels::gemv_hc(down.gemv->type, down.dev, up.gemv->type, up.dev,
+                                        static_cast<const __half *>(hcx16_) + t * hcd, xn + t * hcd, hclo_, y + t * ne,
+                                        lo + t * ne, ne, hc, lr, (int) std::min<int64_t>(16, n - t), nullptr);
+        }
+        if (!ok && (!matmul(down, hcx16_, static_cast<float *>(hclo_), lr, hcd, n) ||
+                    !omph::kernels::silu_f16(static_cast<const float *>(hclo_), y, n * lr, 1.0f / (float) hc,
+                                             nullptr) ||
+                    !matmul(up, y, static_cast<float *>(hcg_), hcd, lr, n) ||
+                    !omph::kernels::hc_gated_mean(xn, static_cast<const float *>(hcg_), y, lo, n, ne, hc,
+                                                  nullptr))) {
+            return fail("hyper-connection mix failed");
+        }
     }
-    if (!omph::kernels::cast_f32_to_f16(static_cast<const float *>(xn_), hcx16_, T * hcd, nullptr)) {
-        return fail("hyper-connection cast failed");
-    }
-    // lo = silu(down @ xn / hc); gate = up @ lo; inject @ xn / hc
-    if (!matmul(down, hcx16_, static_cast<float *>(hclo_), lr, hcd, T)) {
-        return fail("hyper-connection down failed");
-    }
-    if (!omph::kernels::scale_f32(static_cast<const float *>(hclo_), static_cast<float *>(hclo_),
-                                  T * lr, 1.0f / (float) hc, true, nullptr)) {
-        return fail("hyper-connection silu failed");
-    }
-    if (!omph::kernels::cast_f32_to_f16(static_cast<const float *>(hclo_), h16_, T * lr, nullptr)) {
-        return fail("hyper-connection lo cast failed");
-    }
-    if (!matmul(up, h16_, static_cast<float *>(hcg_), hcd, lr, T)) {
-        return fail("hyper-connection up failed");
-    }
-    if (inject != nullptr && !omph::kernels::hc_project(inject, static_cast<const float *>(xn_),
-                                                         inj, T, hcd, hc, nullptr)) {
-        return fail("hyper-connection inject failed");
-    }
-    if (!omph::kernels::hc_gated_mean(static_cast<const float *>(xn_), static_cast<const float *>(hcg_),
-                                      mixed, T, ne, hc, nullptr)) {
-        return fail("hyper-connection mean failed");
-    }
+    hc_blk_ = nullptr;
     return true;
 }
 
-bool Runner::hc_combine(const int64_t T, const float * blk, const float * inj) {
-    if (!omph::kernels::hc_combine(static_cast<float *>(x_), blk, inj, T, h_.n_embd, h_.hc,
-                                   nullptr)) {
+// The sub-layer's output blk waits for the next mix, which adds it to the
+// streams in the launch of its norm (#578); whoever reads x_ first flushes.
+bool Runner::hc_flush(const int64_t T) {
+    if (hc_blk_ != nullptr &&
+        !omph::kernels::hc_combine(static_cast<float *>(x_), hc_blk_, static_cast<const float *>(hcinj_), T,
+                                   h_.n_embd, h_.hc, nullptr)) {
         return fail("hyper-connection combine failed");
     }
+    hc_blk_ = nullptr;
     return true;
-}
-
-bool Runner::hc_head_mix(const int64_t T, float * mixed) {
-    return hc_mix(hc_head_norm_, hc_head_down_, hc_head_up_, nullptr, T, mixed, nullptr);
 }
 
 // The predecessor token at position pos0 + i - s, or -1 when the history does
 // not reach it (before the sequence start).
-int64_t Runner::ple_prev_token(const std::vector<int32_t> & toks, const int64_t i,
+int64_t Runner::ple_prev_token(const int32_t * toks, const int64_t i,
                                const int64_t pos0, const int64_t s) const {
     const int64_t j = i - s;
     if (j >= 0) {
-        return toks[(size_t) j];
+        return toks[j];
     }
     if (ple_prev_pos_ != pos0 || (int64_t) ple_prev_.size() < -j) {
         return -1;
@@ -89,20 +95,20 @@ int64_t Runner::ple_prev_token(const std::vector<int32_t> & toks, const int64_t 
     return ple_prev_[ple_prev_.size() - (size_t) (-j)];
 }
 
-bool Runner::ple_gather(const std::vector<int32_t> & toks, const int64_t T, const int64_t pos0) {
+bool Runner::ple_gather(const int32_t * toks, const int64_t T, const int64_t pos0, const int64_t at) {
     const int64_t n_heads = h_.ple_n_heads;
     const int64_t per_gram = h_.ple_heads_per_ngram;
     const int64_t n_gram = h_.ple_ngram;
     const int64_t n_rows = T * n_heads;
     const int64_t eos = h_.ple_eos;
     const int64_t rows = (int64_t) ple_tb_->ne[1];
-    if (n_rows > ple_cap_rows_) {
+    if (at * n_heads + n_rows > ple_cap_rows_) {
         throw std::runtime_error("per-layer embedding gather larger than its buffer");
     }
     auto * rows_out = ple_rows_.data();
     for (int64_t i = 0; i < T; ++i) {
         int64_t ctx[8];
-        ctx[0] = toks[(size_t) i];
+        ctx[0] = toks[i];
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
             const int64_t t = ple_prev_token(toks, i, pos0, s);
@@ -123,16 +129,21 @@ bool Runner::ple_gather(const std::vector<int32_t> & toks, const int64_t T, cons
                     return fail("per-layer embedding row outside the table");
                 }
                 rows_out[i * n_heads + hi] = (int32_t) row;
+                file_.will_need(*ple_tb_, (size_t) row * (size_t) ple_row_bytes_, (size_t) ple_row_bytes_);
             }
         }
     }
-    // read the quantized rows, then one dequantize of all of them
+    // read the quantized rows (all announced above: one at a time from a cold
+    // page cache they cost 132 us each, together 17, #578), then one
+    // dequantize of all of them. The forward's earlier rows may still be
+    // read by the device: these go after them.
+    auto * host = static_cast<uint8_t *>(ple_host_) + (size_t) (at * n_heads) * (size_t) ple_row_bytes_;
     for (int64_t r = 0; r < n_rows; ++r) {
         file_.read_data(*ple_tb_, (size_t) ple_rows_[(size_t) r] * (size_t) ple_row_bytes_,
-                        static_cast<uint8_t *>(ple_host_) + (size_t) r * (size_t) ple_row_bytes_,
+                        host + (size_t) r * (size_t) ple_row_bytes_,
                         (size_t) ple_row_bytes_, false);
     }
-    if (!omph::kernels::dequantize(ple_type_, ple_host_, cur_, n_rows * h_.ple_head_dim, false,
+    if (!omph::kernels::dequantize(ple_type_, host, cur_, n_rows * h_.ple_head_dim, false,
                                    nullptr)) {
         return fail("per-layer embedding dequant failed");
     }
@@ -175,15 +186,23 @@ bool Runner::ple_commit(const int64_t accepted) {
     return true;
 }
 
-bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0,
-                       const std::vector<int32_t> & toks) {
+// T <= kHcRows tokens whose residual rows start at row `at` of x_.
+bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0, const int32_t * toks,
+                       const int64_t at) {
     const int64_t ne = h_.n_embd;
     const int64_t hc = h_.hc;
     const int64_t channels = hc * ne;
     const int64_t hist = ple_hist_;
     const int64_t dil = h_.ple_ngram;
+    auto * x = static_cast<float *>(x_) + at * channels;
+    // the conv input: a verification's is kept for ple_commit, a prompt's takes
+    // xn_, free once the gate is out (#578)
+    auto * pad = static_cast<float *>(verifying_ ? ple_pad_ : xn_);
+    if (verifying_ && T > kQsaSpecRows) {
+        return fail("per-layer embedding: verification longer than its buffer");
+    }
     // emb: the 16 hash-table rows of each token, head after head
-    if (!ple_gather(toks, T, pos0)) {
+    if (!ple_gather(toks, T, pos0, at)) {
         return false;
     }
     if (!omph::kernels::cast_f32_to_f16(static_cast<const float *>(cur_), h16_, T * ne, nullptr)) {
@@ -195,7 +214,7 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
         return fail("per-layer embedding projections failed");
     }
     // key and the residual are both normed per stream, then dotted
-    if (!omph::kernels::hc_norm(static_cast<const float *>(x_), L.ple_norm_query,
+    if (!omph::kernels::hc_norm(x, L.ple_norm_query,
                                 static_cast<float *>(hcg_), T, ne, hc, (float) h_.eps, nullptr) ||
         !omph::kernels::hc_norm(static_cast<const float *>(xn_), L.ple_norm_key,
                                 static_cast<float *>(xn_), T, ne, hc, (float) h_.eps, nullptr) ||
@@ -211,36 +230,28 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
                                            static_cast<const float *>(hcinj_),
                                            static_cast<float *>(hcg_), T, ne, hc, nullptr) ||
         !omph::kernels::hc_norm(static_cast<const float *>(hcg_), L.ple_norm_conv,
-                                static_cast<float *>(ple_norm_), T, ne, hc, (float) h_.eps,
+                                pad + hist * channels, T, ne, hc, (float) h_.eps,
                                 nullptr)) {
         return fail("per-layer embedding norm failed");
     }
     // the conv input padded with the history the last forwards left
-    if (hipMemcpy(ple_pad_, ple_state_, (size_t) hist * (size_t) channels * 4,
-                  hipMemcpyDeviceToDevice) != hipSuccess ||
-        hipMemcpy(static_cast<uint8_t *>(ple_pad_) + (size_t) hist * channels * 4, ple_norm_,
-                  (size_t) T * (size_t) channels * 4, hipMemcpyDeviceToDevice) != hipSuccess) {
+    if (hipMemcpy(pad, ple_state_, (size_t) hist * (size_t) channels * 4, hipMemcpyDeviceToDevice) != hipSuccess) {
         return fail("per-layer embedding conv padding failed");
     }
-    if (!omph::kernels::ple_conv_add(static_cast<const float *>(ple_pad_), L.ple_conv_w,
-                                     static_cast<const float *>(x_),
-                                     static_cast<const float *>(hcg_),
-                                     static_cast<float *>(x_), T, hist, channels,
+    if (!omph::kernels::ple_conv_add(pad, L.ple_conv_w, x, static_cast<const float *>(hcg_), x, T, hist, channels,
                                      h_.ple_conv_kernel, dil, nullptr)) {
         return fail("per-layer embedding conv failed");
     }
     if (verifying_) {
         ple_pending_ = true;
-        ple_pending_toks_ = toks;
+        ple_pending_toks_.assign(toks, toks + T);
         ple_pending_pos_ = pos0;
     } else {
-        if (hipMemcpy(ple_state_, static_cast<const uint8_t *>(ple_pad_) +
-                                      (size_t) T * (size_t) channels * 4,
-                      (size_t) hist * (size_t) channels * 4, hipMemcpyDeviceToDevice) != hipSuccess) {
+        if (hipMemcpy(ple_state_, pad + T * channels, (size_t) hist * (size_t) channels * 4, hipMemcpyDeviceToDevice) != hipSuccess) {
             return fail("per-layer embedding state save failed");
         }
-        for (const int32_t t : toks) {
-            ple_prev_.push_back(t);
+        for (int64_t i = 0; i < T; ++i) {
+            ple_prev_.push_back(toks[i]);
             if ((int64_t) ple_prev_.size() > h_.ple_ngram - 1) {
                 ple_prev_.erase(ple_prev_.begin());
             }
@@ -282,7 +293,7 @@ bool Runner::mtp_qsa_forward(const LayerWeights & L, const int64_t T, const int6
     const int64_t end = pos0 + T;
     const int64_t b0 = mtp_qsa_raw_pos0_ / kpool;
     const int64_t b1 = end / kpool;
-    if (!omph::kernels::qsa_pool(raw, L.index_k_norm, static_cast<float *>(mtp_qsa_pool_), b0, b1,
+    if (!omph::kernels::qsa_pool(raw, L.index_k_norm, mtp_qsa_pool_, b0, b1,
                                  mtp_qsa_raw_pos0_, kpool, (float) h_.eps, h_.n_rot,
                                  (float) h_.freq_base, nullptr)) {
         return fail("MTP QSA: pooling failed");
@@ -307,7 +318,7 @@ bool Runner::mtp_qsa_forward(const LayerWeights & L, const int64_t T, const int6
                                       heads, (float) h_.eps, h_.n_rot, (float) h_.freq_base,
                                       pos0, nullptr) ||
         !omph::kernels::qsa_scores(static_cast<const float *>(mtp_qsa_q_),
-                                   static_cast<const float *>(mtp_qsa_pool_),
+                                   mtp_qsa_pool_,
                                    static_cast<float *>(mtp_qsa_scores_), T, mtp_qsa_blocks_, pos0,
                                    kpool, heads, 1.0f / std::sqrt((float) dim), nullptr) ||
         !omph::kernels::qsa_topk_mask(static_cast<const float *>(mtp_qsa_scores_),
@@ -377,8 +388,7 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
     const int64_t end = pos0 + T;
     const int64_t b0 = qsa_fwd_pos0_ / kpool;
     const int64_t b1 = end / kpool;
-    float * pooled = static_cast<float *>(qsa_pool_) +
-                     qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
+    void * pooled = static_cast<uint8_t *>(qsa_pool_) + qsa_slot_[(size_t) il] * qsa_blocks_ * dim * 2;
     if (b1 < b0 || b0 < 0 || qsa_fwd_pos0_ < 0) {
         return fail("QSA: the indexer state is ahead of the forward");
     }
@@ -403,15 +413,18 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
                                       (float) h_.eps, h_.n_rot, (float) h_.freq_base, pos0, nullptr)) {
         return fail("QSA: query norm failed");
     }
-    if (!omph::kernels::qsa_scores(static_cast<const float *>(qsa_q_), pooled,
-                                   static_cast<float *>(qsa_scores_), T, qsa_blocks_, pos0, kpool,
-                                   heads, 1.0f / std::sqrt((float) dim), nullptr)) {
-        return fail("QSA: scores failed");
-    }
-    if (!omph::kernels::qsa_topk_mask(static_cast<const float *>(qsa_scores_),
-                                      static_cast<uint64_t *>(qsa_mask_), T, qsa_blocks_, qsa_stride_,
-                                      h_.indexer_top_k / kpool, pos0, kpool, nullptr)) {
-        return fail("QSA: top-k mask failed");
+    // kQsaGroup tokens at a time: the scores are one float per block and token,
+    // 415 MB for a 2048-token chunk at 200k (#578)
+    for (int64_t t0 = 0; t0 < T; t0 += kQsaGroup) {
+        const int64_t n = std::min(kQsaGroup, T - t0);
+        if (!omph::kernels::qsa_scores(static_cast<const float *>(qsa_q_) + t0 * heads * dim, pooled,
+                                       static_cast<float *>(qsa_scores_), n, qsa_blocks_, pos0 + t0, kpool,
+                                       heads, 1.0f / std::sqrt((float) dim), nullptr) ||
+            !omph::kernels::qsa_topk_mask(static_cast<const float *>(qsa_scores_),
+                                          static_cast<uint64_t *>(qsa_mask_) + t0 * qsa_stride_, n, qsa_blocks_,
+                                          qsa_stride_, h_.indexer_top_k / kpool, pos0 + t0, kpool, nullptr)) {
+            return fail("QSA: selection failed");
+        }
     }
     qsa_cur_ = static_cast<const uint64_t *>(qsa_mask_);
     qsa_cur_stride_ = qsa_stride_;
@@ -420,7 +433,7 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
 
 // Undo a verification's QSA state and re-pool the accepted prefix (#573). The
 // backup holds, per layer, the pre-verification history rows and the whole
-// verification's raw keys; blocks [b0, (pre_pos0+accepted)/kpool) are pooled
+// verification's raw keys; blocks [b0, end / kpool) are pooled
 // from them, the rest of the pooled cache is left stale (it is never read
 // before the blocks are completed and pooled again).
 bool Runner::qsa_commit(const int64_t accepted) {
@@ -433,8 +446,7 @@ bool Runner::qsa_commit(const int64_t accepted) {
     }
     const int64_t dim = omph::kernels::kQsaDim;
     const int64_t pre_pos0 = qsa_bak_pre_pos0_;
-    const int64_t pre_hist = qsa_bak_pre_hist_;
-    const int64_t end = pre_pos0 + accepted;
+    const int64_t end = pre_pos0 + qsa_bak_pre_hist_ + accepted;
     int64_t kpool0 = 0;
     for (int64_t il = 0; il < h_.n_layer; ++il) {
         if (qsa_slot_.size() > (size_t) il && qsa_slot_[(size_t) il] >= 0) {
@@ -457,13 +469,11 @@ bool Runner::qsa_commit(const int64_t accepted) {
                       qsa_slot_[(size_t) il] * (max_tokens_ + 3) * dim;
         const float * bak = static_cast<const float *>(qsa_bak_) +
                             qsa_slot_[(size_t) il] * (3 + kQsaSpecRows) * dim;
-        float * pooled = static_cast<float *>(qsa_pool_) +
-                         qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
+        void * pooled = static_cast<uint8_t *>(qsa_pool_) + qsa_slot_[(size_t) il] * qsa_blocks_ * dim * 2;
         const int64_t b0 = pre_pos0 / kpool;
         const int64_t b1 = end / kpool;
-        // the backup's row 0 is the first pre-verification history row, at
-        // position pre_pos0 (the incomplete block's start): pre_pos0, not
-        // pre_pos0 - pre_hist, is the backup's first position
+        // the backup's row 0 is the first history row, at position pre_pos0
+        // (the incomplete block's start); the verification's follow the history
         if (!omph::kernels::qsa_pool(bak, layers_[(size_t) il].index_k_norm, pooled, b0, b1,
                                      pre_pos0, kpool, (float) h_.eps, h_.n_rot,
                                      (float) h_.freq_base, nullptr)) {

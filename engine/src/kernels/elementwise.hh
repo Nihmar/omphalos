@@ -62,10 +62,11 @@ bool q8_roundtrip_f16(const void * x, void * out, int64_t rows, int64_t k, int b
 bool hc_norm(const float * x, const float * w, float * out, int64_t tokens, int64_t ne,
              int64_t hc, float eps, hipStream_t stream);
 
-// The mixed stream: out[t*ne + d] = (1/hc) * sum over s of
-// x[t, s*ne + d] * sigmoid(gate[t, s*ne + d]).
-bool hc_gated_mean(const float * x, const float * gate, float * out, int64_t tokens, int64_t ne,
-                   int64_t hc, hipStream_t stream);
+// The mixed stream: y[t*ne + d] = (1/hc) * sum over s of
+// x[t, s*ne + d] * sigmoid(gate[t, s*ne + d]), in f16; y_lo gets what the
+// rounding dropped, for the expert router (#547).
+bool hc_gated_mean(const float * x, const float * gate, void * y_f16, void * y_lo_f16, int64_t tokens,
+                   int64_t ne, int64_t hc, hipStream_t stream);
 
 // The block output back into every stream: res[t, s*ne + d] +=
 // blk[t*ne + d] * 2 * sigmoid(inject[t*hc + s]) (2*sigmoid centres the weights
@@ -93,9 +94,8 @@ bool ple_conv_add(const float * padded, const float * w, const float * hidden,
 bool hc_broadcast(const float * x, float * out, int64_t tokens, int64_t ne, int64_t hc,
                   hipStream_t stream);
 
-// out[i] = x[i] * scale, then (silu) out = v / (1 + exp(-v)) when `silu`.
-bool scale_f32(const float * x, float * out, int64_t n, float scale, bool silu,
-               hipStream_t stream);
+// v = x[i] * scale, out[i] = v / (1 + exp(-v)) in f16.
+bool silu_f16(const float * x, void * out, int64_t n, float scale, hipStream_t stream);
 
 // out[t*hc + s] = scale * sum over d of a[t, s*ne + d] * b[t, s*ne + d]: the
 // per-stream dot of the per-layer embedding's key and query.
@@ -107,11 +107,13 @@ bool hc_dot(const float * a, const float * b, float * out, int64_t tokens, int64
 bool ple_broadcast_gate(const float * v, const float * gate, float * out, int64_t tokens,
                         int64_t ne, int64_t hc, hipStream_t stream);
 
-// out[t*hc + s] = (1/hc) * sum over d of w[s*hc_dim + d] * x[t*hc_dim + d]:
-// the hyper-connection inject projection, f32 weights (the source's 4 rows are
-// too few for a tile GEMM).
-bool hc_project(const float * w, const float * x, float * out, int64_t tokens,
-                int64_t hc_dim, int64_t hc, hipStream_t stream);
+// The front of a hyper-connection mix in one launch (#578), for hc = 4 streams
+// of ne = 2048: the pending sub-layer output into the streams (hc_combine with
+// the previous mix's `inj`; blk null: nothing pending), hc_norm of the result
+// into xn and, as f16, xn_f16, and - inject [hc][hc*ne] not null - this mix's
+// scatter weights inj[t*hc + s] = (1/hc) * sum over i of inject[s][i] * xn[t][i].
+bool hc_pre(float * x, const float * blk, const float * gamma, const float * inject, float * inj, float * xn,
+            void * xn_f16, int64_t tokens, int64_t ne, int64_t hc, float eps, hipStream_t stream);
 
 // The qwen4exp MTP block's eh_proj input (#573): per token, the token
 // embedding normed with `enorm` [ne] repeated over the hc streams, and the

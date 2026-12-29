@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 #include <random>
 #include <stdexcept>
 
@@ -54,10 +55,12 @@ bool flag(const Json & body, const char * key, bool fallback) {
 
 // OpenAI's reasoning_effort to the template's (xhigh / medium / low), or
 // "off" for "none" / "minimal"
-std::string effort(const Json & v) {
+// Qwen4's template has levels of its own, low / high (its default) / xhigh (#578).
+std::string effort(const Json & v, const bool qwen4) {
     if (!v.is_string()) bad("reasoning_effort must be a string", "reasoning_effort");
     const std::string & e = v.as_string();
-    if (e == "none" || e == "minimal") return "off";
+    if (e == "none" || e == "minimal" || (qwen4 && e == "off")) return "off";
+    if (qwen4 && (e == "medium" || e == "high")) return "high";
     if (e == "low" || e == "medium" || e == "xhigh") return e;
     if (e == "high") return "xhigh";
     bad("unsupported reasoning_effort " + e, "reasoning_effort");
@@ -89,6 +92,45 @@ void collect_images(const Json & content, std::vector<std::string> & images) {
         }
         images.push_back(std::move(bytes));
     }
+}
+
+// OpenAI's response_format: null for free text, else the grammar the answer
+// must follow. Every key it does not know is refused by name.
+std::shared_ptr<const text::JsonSchema> response_format(const Json & body) {
+    const Json * rf = body.find("response_format");
+    if (rf == nullptr || rf->is_null()) return nullptr;
+    const auto refuse = [](const std::string & why) { bad("response_format: " + why, "response_format"); };
+    const auto only = [&](const Json & object, std::initializer_list<const char *> keys, const char * where) {
+        for (const auto & [k, v] : object.members()) {
+            if (std::find(keys.begin(), keys.end(), k) == keys.end()) {
+                refuse("unsupported field \"" + k + "\"" + where);
+            }
+        }
+    };
+    if (!rf->is_object() || !rf->get("type").is_string()) refuse("must be an object with a string \"type\"");
+    const std::string & type = rf->get("type").as_string();
+    if (type == "text" || type == "json_object") {
+        only(*rf, {"type"}, (" for type \"" + type + "\"").c_str());
+        if (type == "text") return nullptr;
+        return std::make_shared<text::JsonSchema>(text::JsonSchema::any_object());
+    }
+    if (type != "json_schema") refuse("unsupported type \"" + type + "\" (text, json_object or json_schema)");
+    only(*rf, {"type", "json_schema"}, "");
+    const Json & js = rf->get("json_schema");
+    if (!js.is_object()) refuse("\"json_schema\" must be an object");
+    only(js, {"name", "description", "strict", "schema"}, " in \"json_schema\"");
+    for (const char * key : {"name", "description"}) {
+        if (js.has(key) && !js.get(key).is_string()) refuse(std::string("\"") + key + "\" must be a string");
+    }
+    // the answer always conforms, strict or not
+    if (!js.get("strict").is_null() && !js.get("strict").is_bool()) refuse("\"strict\" must be a boolean");
+    if (!js.has("schema")) refuse("\"json_schema\" needs a \"schema\"");
+    try {
+        return std::make_shared<text::JsonSchema>(text::JsonSchema::compile(js.get("schema")));
+    } catch (const text::SchemaError & e) {
+        refuse(e.what());
+    }
+    return nullptr;
 }
 
 void parse_sampling(const Json & body, const Defaults & d, Job & job) {
@@ -205,7 +247,9 @@ Job parse_request(const Json & body, const bool chat, const Defaults & defaults)
     Job job;
     job.chat = chat;
     parse_sampling(body, defaults, job);
+    job.json = response_format(body);
     if (!chat) {
+        if (job.json != nullptr) bad("response_format is only for /v1/chat/completions", "response_format");
         job.thinking = false;
         job.echo = flag(body, "echo", false);
         const Json * p = body.find("prompt");
@@ -253,6 +297,10 @@ Job parse_request(const Json & body, const bool chat, const Defaults & defaults)
     const bool no_tools = choice.is_string() && choice.as_string() == "none";
     if (!tools.is_null() && !tools.is_array()) bad("tools must be an array", "tools");
     if (tools.is_array() && tools.size() > 0 && !no_tools) {
+        if (job.json != nullptr) {
+            bad("response_format cannot be combined with tools: omit one, or send tool_choice \"none\"",
+                "response_format");
+        }
         job.parse_tools = true;
         job.tools = tools;
         req.set("tools", tools);
@@ -283,7 +331,7 @@ Job parse_request(const Json & body, const bool chat, const Defaults & defaults)
             }
             req.set("reasoning_effort", Json::string(e));
         } else {
-            const std::string e = effort(*v);
+            const std::string e = effort(*v, defaults.chat_template == text::ChatTemplate::Qwen4);
             if (e == "off") {
                 req.set("enable_thinking", Json::boolean(false));
             } else {
@@ -294,14 +342,24 @@ Job parse_request(const Json & body, const bool chat, const Defaults & defaults)
     if (const Json * v = req.find("enable_thinking"); v != nullptr && !v->is_bool()) {
         bad("enable_thinking must be a boolean", "chat_template_kwargs");
     }
-    const Json * et = req.find("enable_thinking");
-    job.thinking = et == nullptr || et->as_bool();
     try {
         job.prompt_segments = text::render_chat_segments(req, defaults.chat_template);
         job.prompt = text::join_segments(job.prompt_segments);
+        if (job.json != nullptr) {
+            // The templates have more ways to turn the reasoning off than
+            // enable_thinking (Sharp's effort and markers, Qwen4's "off"): the
+            // constraint must start where the prompt left the <think> block.
+            const size_t end = job.prompt.find_last_not_of(" \n");
+            job.thinking = end == std::string::npos || !job.prompt.substr(0, end + 1).ends_with("</think>");
+        }
     } catch (const std::runtime_error & e) {
         bad(e.what(), "messages");
     }
+    // the output starts inside the reasoning when the prompt leaves <think>
+    // open: every switch of every template shows there (#578)
+    size_t end = job.prompt.size();
+    while (end > 0 && is_space(job.prompt[end - 1])) --end;
+    job.thinking = end >= 7 && job.prompt.compare(end - 7, 7, "<think>") == 0;
     return job;
 }
 

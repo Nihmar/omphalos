@@ -106,6 +106,9 @@ struct KvCache {
     // (bit p/4 of word (p/4)/64). Null: dense causal attention.
     const uint64_t * qsa = nullptr;
     int64_t qsa_stride = 0;  // 64-bit words per query
+    // scratch for a prefill chunk's per-workgroup unions of those rows (#578):
+    // ceil(tokens / 16) rows of qsa_stride words
+    uint64_t * qsa_union = nullptr;
 };
 
 // Causal attention with GQA and the sigmoid output gate. q, gate, out:

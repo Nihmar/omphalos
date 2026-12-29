@@ -29,6 +29,7 @@ add_library(omphalos SHARED
     src/format/sha256.cc
     src/text/tokenizer.cc
     src/text/json.cc
+    src/text/json_grammar.cc
     src/text/chat.cc
     src/text/chat_sharp.cc
     src/text/chat_qwen4.cc
