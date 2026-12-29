@@ -1,0 +1,33 @@
+# Constrained JSON (`response_format`): decode speed with the constraint against without
+
+engine: branch claude/json-schema-output-105424 at cdd22d5 (the later d2e7323 only widens a
+comparison margin in the sampler's mask).  RX 9060 XT 16 GB, desktop active, nothing else on the
+GPU.  Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.omph, --ctx 8192, thinking off.
+tools/bench_json_constraint.py: eight paragraphs to translate, the prompt asking for the JSON
+itself, so that the free answer is the constrained one (same text in every row below).  A warm-up
+pair, then 5 alternated pairs; median (min - max) ms/token as the server's timings report it.
+The free run generates one token more (the end of generation: the constraint stops at the closing
+bracket), so the totals are the fair comparison.
+
+| drafts  | temperature | free                      | constrained               | total free / constrained | drafts kept  |
+|---------|-------------|---------------------------|---------------------------|--------------------------|--------------|
+| MTP     | 0           | 18.510 (18.464 - 18.520)  | 18.590 (18.562 - 18.598)  | 4331 / 4331 ms (0.0 %)   | 154/261 both |
+| MTP     | 0.3         | 18.880 (18.871 - 18.902)  | 19.221 (19.195 - 19.247)  | 4418 / 4478 ms (+1.4 %)  | 156/243 both |
+| DFlash2 | 0           | 16.714 (16.687 - 16.719)  | 16.787 (16.763 - 16.792)  | 3911 / 3911 ms (0.0 %)   | 160, 159/473 |
+| DFlash2 | 0.3         | 19.717 (19.713 - 19.723)  | 20.041 (20.039 - 20.042)  | 4594 / 4650 ms (+1.2 %)  | 151, 150/481 |
+
+Without response_format against main (omph-server built from the same engine sources as c9ba9f0),
+MTP: 18.498 ms/token greedy and 18.864 at 0.3, i.e. +0.1 % on this branch at both: noise.
+
+Why it is cheap: greedy keeps the device argmax and brings a row to the host only when that token
+is illegal; sampled rows are on the host already and only the tokens within the temperature cut
+are looked up.  Host cost per row on the real vocabulary (248,320 tokens), i5-13400F, random
+normal logits (sigma 3: a real row is far more peaked):
+
+| state                        | legal tokens | greedy pick, free / constrained | temperature 0.3  | temperature 1.0  |
+|------------------------------|--------------|---------------------------------|------------------|------------------|
+| before the object            | 404          | 0.24 / 0.20 ms                  | 0.59 / 3.05 ms   | 1.66 / 3.25 ms   |
+| inside a string              | 245,679      | 0.25 / 0.16 ms                  | 0.58 / 1.04 ms   | 1.60 / 2.46 ms   |
+| in the reasoning             | 248,319      | 0.24 / 0.16 ms                  | 0.59 / 1.03 ms   | 1.60 / 2.58 ms   |
+
+The first constrained request builds the table of token bytes: 32 ms, once per process, host RAM.

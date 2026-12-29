@@ -574,6 +574,10 @@ What to know when using it:
   writes, integers and fractions to 18 digits, exponents to 2.
 - It cannot be combined with `tools` (400), unless `tool_choice` is `"none"`.
 
+On the 27B a constrained answer takes the same time as the free one when greedy
+and 1.2-1.4 % more at temperature 0.3, with MTP and with DFlash2
+(`bench/results/json-constraint.txt`).
+
 #### Web UI
 
 With the build's `-DOMPH_WEBUI_DIR=<llama.cpp>/build-hip/tools/ui/ui-gzip/_gzip` (or a
