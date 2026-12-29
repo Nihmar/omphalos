@@ -50,11 +50,14 @@ private:
 };
 
 // The automaton: which byte strings are prefixes of a conforming text. The
-// schema must outlive it. Bounded where the grammar would let a model loop
-// without end: whitespace runs, digits, and the nesting of untyped values.
+// schema must outlive it. Narrower than JSON where the full grammar would let
+// a model loop or drift: whitespace is what a serializer writes (a line break
+// and its indentation around members, one space after a colon, none before a
+// comma or a colon), and whitespace runs, digits and the nesting of untyped
+// values are bounded.
 class JsonMatcher {
 public:
-    static constexpr int kMaxSpace = 64;     // consecutive whitespace bytes
+    static constexpr int kMaxSpace = 64;     // a line break and its indentation
     static constexpr int kMaxDigits = 18;    // integer digits (an int64), and fraction digits
     static constexpr int kMaxExpDigits = 2;  // every number stays a finite double
     static constexpr size_t kMaxDepth = 128;  // where untyped values stop nesting
@@ -90,6 +93,7 @@ private:
     };
     enum class Str : uint8_t { Plain, Escape, Hex, LowEscape, LowU, Utf8 };
 
+    bool may_space(uint8_t c) const;
     bool step_string(uint8_t c, bool & closed);
     bool step_literal(Frame & f, uint8_t c);
     bool start_value(uint8_t c);

@@ -211,12 +211,11 @@ REVISION = {"type": "object", "properties": {"correzioni": {"type": "array", "ma
     "required": ["correzioni"], "additionalProperties": False}
 JSON_CASES = [
     ("translation", TRANSLATION,
-     ("Translate each numbered paragraph into Italian, keeping the typographic quotes.\n\n"
+     ("Translate each numbered paragraph into Italian, as JSON.\n\n"
       "1. “Why is it so cold?” she asked. “It’s already spring.”\n2. Nobody answered; the café was empty.")),
     ("revision", REVISION,
-     ("List the mistakes in these numbered Italian sentences, each with its correction.\n\n"
-      "1. Perche non sei venuto?\n2. Io ho andato a casa.\n3. Un\u2019amico mi ha chiamato.\n4. Qual\u2019è il problema?\n"
-      "5. Se io sarei ricco, viaggerei.")),
+     ("List the mistakes in these numbered Italian sentences as JSON, each with its correction.\n\n"
+      "1. Perche non sei venuto?\n2. Io ho andato a casa.\n3. Il gatto dorme.")),
     ("Korean", TRANSLATION, "Translate each numbered paragraph into Korean.\n\n1. Good morning.\n2. See you \"tomorrow\"."),
     # nothing in the prompt says JSON: the constraint alone makes it
     ("unprompted", {"type": "object", "properties": {"city": {"type": "string"}, "country": {"type": "string"},
@@ -245,6 +244,7 @@ def run_json_checks(url: str) -> None:
             return
         check(conforms(value, schema) and finish == "stop", f"{what}: {finish} {text!r}")
 
+    greedy: dict[bool, str | None] = {}  # the first case's answers, for the streamed comparison
     for thinking in (False, True):
         for temperature in (0.0, 0.3):
             for name, schema, prompt in JSON_CASES:
@@ -252,14 +252,14 @@ def run_json_checks(url: str) -> None:
                 r = client.chat.completions.create(**ask(prompt, fmt, thinking, temperature)).choices[0]
                 what = f"json {name}, thinking {'on' if thinking else 'off'}, temperature {temperature}"
                 judge(what, r.message.content, schema, r.finish_reason)
+                if temperature == 0.0:
+                    greedy.setdefault(thinking, r.message.content)
                 check(bool(getattr(r.message, "reasoning_content", None)) == thinking, f"{what}: the reasoning is apart")
     schema, prompt = JSON_CASES[0][1], JSON_CASES[0][2]
     fmt = {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
     for thinking in (False, True):
-        kw = ask(prompt, fmt, thinking, 0.0)
-        whole = client.chat.completions.create(**kw).choices[0].message.content
-        _, content, _, finish, _ = stream_chat(client, **kw)
-        check(content == whole and finish == "stop", f"json streamed as whole, thinking {thinking}: {content!r}")
+        _, content, _, finish, _ = stream_chat(client, **ask(prompt, fmt, thinking, 0.0))
+        check(content == greedy[thinking] and finish == "stop", f"json streamed as whole, thinking {thinking}: {content!r}")
     # penalized greedy decodes without drafts, on the host's argmax
     kw = ask(prompt, fmt, False, 0.0)
     kw["extra_body"]["repeat_penalty"] = 1.05

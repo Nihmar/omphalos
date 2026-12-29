@@ -74,7 +74,8 @@ int main() {
     const JsonSchema tr = schema(R"({"type":"object","properties":{"1":{"type":"string"},"2":{"type":"string"}},)"
                                  R"("required":["1","2"],"additionalProperties":false})");
     CHECK(whole(tr, R"({"1":"a","2":"b"})"), "compact");
-    CHECK(whole(tr, "\n{\n  \"1\": \"a\",\n  \"2\" : \"\"\n}\n"), "pretty-printed");
+    CHECK(whole(tr, "\n\n{\n  \"1\": \"a\",\n  \"2\": \"\"\n}\n") && whole(tr, "{\n\t\"1\": \"a\", \"2\": \"b\"}"),
+          "pretty-printed");
     CHECK(whole(tr, "{\"1\":\"perché è così\",\"2\":\"안녕하세요 “ciao” « — » 😀\"}"), "UTF-8 text");
     CHECK(whole(tr, R"({"1":"a\nb\t\"c\" \\ \/ \b\f\r","2":"\u00e8\uD83D\ude00"})"), "escapes");
     CHECK(judge(tr, R"({"1":"a")") == "prefix", "cut after a value");
@@ -94,6 +95,11 @@ int main() {
     CHECK(bad(tr, "{\"1\":\"\xC3\"") && bad(tr, "{\"1\":\"\x80") && bad(tr, "{\"1\":\"\xC0\xAF") &&
               bad(tr, "{\"1\":\"\xED\xA0\x80") && bad(tr, "{\"1\":\"\xF5"),
           "invalid UTF-8");
+    // whitespace no serializer writes is where a model that wanted something
+    // illegal would go on filling
+    CHECK(bad(tr, "{\r") && bad(tr, "{\n\n") && bad(tr, "{\"1\" ") && bad(tr, "{\"1\":  ") && bad(tr, "{\"1\":\n") &&
+              bad(tr, "{\"1\":\"a\" ") && bad(tr, "{\"1\":\"a\"\n") && bad(tr, "{\"1\":\"a\",\"2\":\"b\" "),
+          "stray whitespace");
     CHECK(judge(tr, "{" + std::string(JsonMatcher::kMaxSpace, ' ')) == "prefix" &&
               bad(tr, "{" + std::string(JsonMatcher::kMaxSpace + 1, ' ')),
           "endless whitespace");
@@ -110,6 +116,8 @@ int main() {
         for (int i = 0; i < n; ++i) s += (i > 0 ? "," : "") + item;
         return s;
     };
+    CHECK(whole(rev, "{\n  \"correzioni\": [\n    " + item + ",\n    " + item + "\n  ]\n}") && bad(rev, list(1) + "\n,"),
+          "a pretty-printed array");
     CHECK(whole(rev, list(0) + "]}") && whole(rev, list(1) + "]}") && whole(rev, list(3) + "]}"), "0..maxItems items");
     CHECK(bad(rev, list(3) + ",") && bad(rev, list(1) + ",]"), "past maxItems, or a trailing comma");
     const std::string head = R"({"correzioni":[{"n":-12,"tipo":)";

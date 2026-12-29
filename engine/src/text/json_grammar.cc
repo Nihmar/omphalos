@@ -8,7 +8,7 @@ namespace {
 
 constexpr std::string_view kThinkEnd = "</think>";
 
-bool is_space(const uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+bool is_space(const uint8_t c) { return c == ' ' || c == '\t' || c == '\n'; }
 bool is_digit(const uint8_t c) { return c >= '0' && c <= '9'; }
 
 // The continuation bytes after lead byte `c` (0: not a multi-byte lead), and
@@ -170,6 +170,23 @@ bool JsonMatcher::may_close(const Frame & f) const {
            std::find(node.required.begin() + (std::ptrdiff_t) f.n, node.required.end(), 1) == node.required.end();
 }
 
+// Whitespace byte `c` between two symbols, after `spaces_` others.
+bool JsonMatcher::may_space(const uint8_t c) const {
+    if (spaces_ >= kMaxSpace) return false;
+    // around the whole value (a model writes "\n\n" after its reasoning)
+    if (stack_.empty() || (stack_.size() == 1 && stack_[0].phase == Phase::Value)) return true;
+    const Frame & f = stack_.back();
+    if (f.phase == Phase::Colon) return false;
+    if (f.phase == Phase::Value && stack_[stack_.size() - 2].phase == Phase::ObjectNext) {
+        return c == ' ' && spaces_ == 0;  // after a colon
+    }
+    if (f.phase == Phase::ObjectNext || f.phase == Phase::ArrayNext) {
+        // after a member: only the line break before the closing bracket
+        if (spaces_ == 0 && (c != '\n' || !may_close(f))) return false;
+    }
+    return c != '\n' || spaces_ == 0;
+}
+
 bool JsonMatcher::step_string(const uint8_t c, bool & closed) {
     switch (str_) {
         case Str::Plain:
@@ -300,8 +317,13 @@ bool JsonMatcher::step(const uint8_t c) {
     const bool between = p == Phase::Value || p == Phase::ObjectFirst || p == Phase::ObjectKey || p == Phase::Colon ||
                          p == Phase::ObjectNext || p == Phase::ArrayFirst || p == Phase::ArrayNext;
     if (between) {
-        if (is_space(c)) return ++spaces_ <= kMaxSpace;
+        if (is_space(c)) {
+            const bool ok = may_space(c);
+            ++spaces_;
+            return ok;
+        }
         if (stack_.empty()) return false;
+        if (spaces_ > 0 && c == ',') return false;
     }
     spaces_ = 0;
     Frame & f = stack_.back();

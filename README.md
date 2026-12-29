@@ -566,8 +566,12 @@ What to know when using it:
 - `max_tokens`, a `stop` string or a full context can still cut the answer
   short, and then it is not whole JSON (`finish_reason` is `length` for the
   first and the last).
-- To keep a model from looping, a run of whitespace is limited to 64 bytes,
-  integers and fractions to 18 digits, exponents to 2.
+- The grammar cannot repair what the model meant: told nothing about JSON, a
+  model may close a string at a quotation mark it forgot to escape, or write
+  `547,000` where the grammar reads `547` and a comma. Asking for JSON in the
+  prompt avoids most of it.
+- To keep a model from looping, whitespace is limited to what a serializer
+  writes, integers and fractions to 18 digits, exponents to 2.
 - It cannot be combined with `tools` (400), unless `tool_choice` is `"none"`.
 
 #### Web UI
