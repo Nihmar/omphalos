@@ -533,11 +533,50 @@ dropped in silence ([#284](https://github.com/Nihmar/omphalos/issues/284)).
 | `stream` | SSE `chat.completion.chunk` / `text_completion` events |
 | `stream_options.include_usage` | adds a final chunk with the `usage` object |
 | `n` | must be `1` (the engine serves one sequence) |
+| `response_format` | chat only: `{"type": "text"}` (free text), `{"type": "json_object"}` (any JSON object) or `{"type": "json_schema", "json_schema": {"name", "strict", "schema"}}`. See [Constrained JSON](#constrained-json) below |
 | `logit_bias` | refused: not implemented. Send `{}` or nothing |
 | `image_url` parts | `data:` URLs only (`data:image/png;base64,...`), one per image item; `--mmproj` is required and its `<|image_pad|>` placeholder must line up with the images. Audio, video and file parts are refused |
 | `prompt` | `/v1/completions`: a string, token ids, or a batch of one -- no chat template, so no reasoning split |
 | `add_generation_prompt` | ignored for chat: the server always appends the assistant's turn (that is what a chat request means here) |
 | `echo` | `/v1/completions`: prepend the prompt to `choices[0].text` |
+
+#### Constrained JSON
+
+With `response_format` the answer is decoded under a grammar: every token must
+continue a JSON text that conforms to the schema (`strict` or not), and the
+generation stops, with `finish_reason` `stop`, when the JSON is complete.
+Drafts keep working: one that breaks the grammar is rejected. With thinking on,
+the reasoning is free and the constraint starts after `</think>`; with
+`enable_thinking: false` it starts at the first token.
+
+The schema subset: `object` (`properties`, `required`,
+`additionalProperties: false`), `array` (`items`, `maxItems`), `string`,
+`integer`, `number`, `boolean`, `null`, an `enum` of strings with or without
+`type`, and `{}` for any value, nested freely. `title`, `description`,
+`default`, `examples`, `$schema` and `$comment` are accepted and constrain
+nothing. Any other keyword (`minItems`, `pattern`, `anyOf`, `$ref`, a list of
+types, ...) is a 400 that names it.
+
+What to know when using it:
+
+- Keys come out in the order of `properties`, each at most once; keys not in
+  `required` may be left out, and unlisted keys are never written.
+- The schema is **not** added to the prompt: describe the wanted answer there
+  too, the grammar only forbids what does not fit.
+- `max_tokens`, a `stop` string or a full context can still cut the answer
+  short, and then it is not whole JSON (`finish_reason` is `length` for the
+  first and the last).
+- The grammar cannot repair what the model meant: told nothing about JSON, a
+  model may close a string at a quotation mark it forgot to escape, or write
+  `547,000` where the grammar reads `547` and a comma. Asking for JSON in the
+  prompt avoids most of it.
+- To keep a model from looping, whitespace is limited to what a serializer
+  writes, integers and fractions to 18 digits, exponents to 2.
+- It cannot be combined with `tools` (400), unless `tool_choice` is `"none"`.
+
+On the 27B a constrained answer takes the same time as the free one when greedy
+and 1.2-1.4 % more at temperature 0.3, with MTP and with DFlash2
+(`bench/results/json-constraint.txt`).
 
 #### Web UI
 

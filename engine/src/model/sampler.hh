@@ -9,6 +9,8 @@
 #include <random>
 #include <vector>
 
+#include "text/json_grammar.hh"
+
 namespace omph::model {
 
 struct Sampling {
@@ -88,8 +90,10 @@ private:
 // top-p over a descending prefix sorted only as far as its mass needs. The
 // kept tokens are in descending order when top-p applies, else in id order.
 // `row` is modified in place when the penalties are on (the callers own their
-// logits buffer).
-void distribution(float * row, int64_t nv, const Sampling & s, const PenaltyWindow & pen, Dist & d);
+// logits buffer). With `json`, only the tokens it allows, after the penalties
+// and before the truncations: the kept set is that of the legal tokens alone.
+void distribution(float * row, int64_t nv, const Sampling & s, const PenaltyWindow & pen, Dist & d,
+                  const text::JsonConstraint * json = nullptr);
 
 // A draw from d without token `skip` (-1: none).
 int32_t draw(const Dist & d, int32_t skip, std::mt19937_64 & rng);
@@ -113,10 +117,13 @@ int32_t draw_residual(const Dist & p, const Dist & q, int32_t skip, std::mt19937
 // is what reports the corruption).
 int32_t argmax_finite(const float * row, int64_t nv);
 
+// argmax_finite over the tokens `json` allows; -1 when it allows none.
+int32_t argmax_allowed(const float * row, int64_t nv, const text::JsonConstraint & json);
+
 // The decision over one logits row: the penalties, then the argmax
 // (temperature 0, llama.cpp applies them before the greedy pick too) or a
 // sampled draw.
 int32_t sample_row(std::vector<float> & logits, const Sampling & s, const std::vector<int32_t> & seq,
-                   std::mt19937_64 & rng);
+                   std::mt19937_64 & rng, const text::JsonConstraint * json = nullptr);
 
 } // namespace omph::model

@@ -540,6 +540,8 @@ struct Server {
             return;
         }
         greq.max_tokens = job.max_tokens > 0 ? job.max_tokens : gen.context();
+        greq.json = job.json;
+        greq.json_after_think = job.thinking;
         greq.sampling.temperature = job.temperature;
         greq.sampling.top_k = job.top_k;
         greq.sampling.top_p = job.top_p;

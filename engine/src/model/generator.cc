@@ -669,21 +669,41 @@ GenerateResult Generator::generate_inner(const std::vector<int32_t> & prompt_ids
     // residual from norm(max(0, p - q)). OMPH_SPEC_POINTMASS=1 keeps the
     // pre-#394 point-mass rule for the A/B.
     const bool sampled_mtp = !greedy && !env_.spec_pointmass;
-    int32_t next = forcing ? (*req.force)[0] : sample_row(logits, req.sampling, seq_, rng_);
+    // Constrained JSON: `json` is the state after every token chosen so far, so
+    // it is what the next row's token is checked against. Drafts never move it
+    // unless they are accepted, and nothing accepted is taken back.
+    std::unique_ptr<omph::text::JsonConstraint> json;
+    if (req.json != nullptr && !forcing) {
+        if (token_bytes_ == nullptr) {
+            token_bytes_ = std::make_unique<omph::text::TokenBytes>(*tokenizer_, eog_);
+        }
+        json = std::make_unique<omph::text::JsonConstraint>(*req.json, *token_bytes_, req.json_after_think);
+    }
+    std::vector<float> json_row;
+    // The greedy token of row `t`: the device's argmax when it is legal (it is
+    // then the best legal token too), else the best legal one of the row, which
+    // only then comes to the host. -1: none, or the copy failed.
+    const auto greedy_pick = [&](const int32_t argmax, const int64_t t) {
+        if (json == nullptr || json->allowed(argmax)) return argmax;
+        if (!runner_->greedy_row(t, json_row)) return -1;
+        return argmax_allowed(json_row.data(), (int64_t) json_row.size(), *json);
+    };
+    int32_t next = forcing ? (*req.force)[0] : sample_row(logits, req.sampling, seq_, rng_, json.get());
     if (forcing && req.forced_logits != nullptr) {
         req.forced_logits->insert(req.forced_logits->end(), logits.begin(), logits.end());
     }
     // a token decided: report it, and say whether to go on. `at` is the
     // position the token will occupy: an accepted draft is emitted before it is
     // committed, so seq_.size() is not it (#340).
-    const auto emit = [&](const int32_t t, const int64_t at) {
+    // `last`: the token completes the constrained JSON.
+    const auto emit = [&](const int32_t t, const int64_t at, const bool last) {
         res.tokens.push_back(t);
         // The elapsed decode so far, before the callback: a live `timings`
         // chunk (#388) needs predicted_ms / predicted_per_second, and both
         // were zero until the end of the run (they are set below too).
         res.decode_ms = omph::runtime::now_ms() - t1;
         const bool cont = on_token ? on_token(t) : true;
-        if (is_eog(t)) {
+        if (last || is_eog(t)) {
             res.stop = GenerateResult::Stop::EndOfGeneration;
             return false;
         }
@@ -709,7 +729,16 @@ GenerateResult Generator::generate_inner(const std::vector<int32_t> & prompt_ids
         res.stop = GenerateResult::Stop::Length;
         return res;
     }
-    bool go = emit(next, (int64_t) seq_.size());
+    // A decided token enters the constraint and is reported. A token it refuses
+    // (a row with no legal token: not finite) ends the run with an error.
+    const auto decide = [&](const int32_t t) {
+        if (json != nullptr && !json->accept(t)) {
+            res.stop = GenerateResult::Stop::Error;
+            return false;
+        }
+        return emit(t, (int64_t) seq_.size(), json != nullptr && json->complete());
+    };
+    bool go = decide(next);
     if (req.speculative && (config_.mtp || runner_->dflash_on()) && !forcing && speculate) {
         // Speculative decoding (#122, #124): draft k tokens with the MTP block (or DFlash2, #245),
         // verify [next, drafts] in one forward, keep the drafts the model
@@ -796,10 +825,12 @@ GenerateResult Generator::generate_inner(const std::vector<int32_t> & prompt_ids
             int64_t a = 0;
             int32_t after = -1;  // the token after the kept drafts
             if (greedy) {
-                while (a + 1 < (int64_t) batch.size() && batch[(size_t) a + 1] == am[(size_t) a]) {
+                after = greedy_pick(am[0], 0);
+                while (a + 1 < (int64_t) batch.size() && batch[(size_t) a + 1] == after) {
                     ++a;
+                    if (json != nullptr && json->accept(after) && json->complete()) break;
+                    after = greedy_pick(am[(size_t) a], a);
                 }
-                after = am[(size_t) a];
             } else {
                 if (req.sampling.penalizes()) {
                     pen.reset(seq_, req.sampling.penalty_last_n);
@@ -811,13 +842,14 @@ GenerateResult Generator::generate_inner(const std::vector<int32_t> & prompt_ids
                     if (req.sampling.penalizes()) {
                         pen.next(seq_, batch[(size_t) a]);
                     }
-                    distribution(rows.data() + a * nv, nv, req.sampling, pen, dist);
+                    distribution(rows.data() + a * nv, nv, req.sampling, pen, dist, json.get());
                     if (a + 1 == (int64_t) batch.size()) {
                         after = draw(dist, -1, rng_);
                         break;
                     }
                     const int32_t x = batch[(size_t) a + 1];
-                    const double px = prob_of(dist, x);
+                    const double px = prob_of(dist, x);  // 0 for a draft the constraint refuses
+                    const int64_t kept = a;
                     if (!draft_q.empty()) {
                         // speculative sampling (#394): keep with min(1, p/q),
                         // reject into norm(max(0, p - q))
@@ -834,6 +866,9 @@ GenerateResult Generator::generate_inner(const std::vector<int32_t> & prompt_ids
                     } else {
                         after = draw(dist, x, rng_);
                     }
+                    if (json != nullptr && a > kept && json->accept(x) && json->complete()) {
+                        break;  // the draft closed the JSON: nothing comes after it
+                    }
                 }
             }
             res.accepted += a;
@@ -843,7 +878,7 @@ GenerateResult Generator::generate_inner(const std::vector<int32_t> & prompt_ids
             // drafted after it would sit in the cached sequence, #160).
             int64_t keep = a + 1;
             for (int64_t j = 1; j <= a; ++j) {
-                if (!emit(batch[(size_t) j], pos + j)) {
+                if (!emit(batch[(size_t) j], pos + j, j == a && json != nullptr && json->complete())) {
                     keep = j;
                     go = false;
                     break;
@@ -859,7 +894,7 @@ GenerateResult Generator::generate_inner(const std::vector<int32_t> & prompt_ids
             hist.insert(hist.end(), batch.begin(), batch.begin() + keep);
             if (go) {
                 next = after;
-                go = emit(next, (int64_t) seq_.size());
+                go = decide(next);
             }
         }
     } else {
@@ -880,9 +915,10 @@ GenerateResult Generator::generate_inner(const std::vector<int32_t> & prompt_ids
                 if (res.tokens.size() >= req.force->size()) break;
                 next = (*req.force)[res.tokens.size()];
             } else {
-                next = on_device >= 0 ? on_device : sample_row(step, req.sampling, seq_, rng_);
+                next = on_device >= 0 ? greedy_pick(on_device, 0)
+                                      : sample_row(step, req.sampling, seq_, rng_, json.get());
             }
-            go = emit(next, (int64_t) seq_.size());
+            go = decide(next);
         }
     }
     if (res.stop == GenerateResult::Stop::Error) {

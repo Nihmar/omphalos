@@ -218,6 +218,11 @@ public:
     // decode step's values bit for bit) and `argmax` stays empty.
     bool verify(const std::vector<int32_t> & toks, int64_t pos0, std::vector<int32_t> & argmax,
                 std::vector<float> * logits = nullptr);
+    // Row `t` of the logits the last greedy verification (or, with t = 0, the
+    // last single-token greedy forward) took its argmax from, to the host: 1 MB,
+    // for the constrained row whose device argmax is not a legal token. Valid
+    // until the next call that computes logits.
+    bool greedy_row(int64_t t, std::vector<float> & row);
     // Keeps the first `accepted` (1 .. T) tokens of the last verification:
     // swaps in the advanced states when all are kept, else replays the kept
     // prefix onto the old ones and restores the FP16-ring slots of the rest.
@@ -774,6 +779,7 @@ private:
     bool verifying_ = false;
     int64_t verify_tokens_ = 0;
     int64_t verify_pos0_ = 0;
+    std::vector<float> verify_logits_;  // ... or, without the device argmax, its rows (greedy_row)
     std::vector<int32_t> * verify_argmax_ = nullptr;  // verify(): rows' tokens from lm_head
     void * spec_keys_ = nullptr;                      // their packed argmax keys (device)
     static constexpr int64_t kVerifyRowsMax = 32;

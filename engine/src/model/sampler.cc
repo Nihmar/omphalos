@@ -113,9 +113,22 @@ void PenaltyWindow::apply(float * row, const int64_t nv, const Sampling & s) con
     }
 }
 
-void distribution(float * row, const int64_t nv, const Sampling & s, const PenaltyWindow & pen, Dist & d) {
+void distribution(float * row, const int64_t nv, const Sampling & s, const PenaltyWindow & pen, Dist & d,
+                  const text::JsonConstraint * json) {
     if (s.penalizes()) {
         pen.apply(row, nv, s);
+    }
+    if (json != nullptr) {
+        // Only the tokens the cut below can keep are looked up: a row at a low
+        // temperature has a few, and the rest never reach the candidates.
+        const int32_t top = argmax_allowed(row, nv, *json);
+        // (31, not the cut's 30: the two are rounded differently)
+        const float cut = top >= 0 ? row[top] - 31.0f * s.temperature : 0.0f;
+        for (int64_t i = 0; i < nv && top >= 0; ++i) {
+            if (row[i] >= cut && !json->allowed((int32_t) i)) {
+                row[i] = -std::numeric_limits<float>::infinity();
+            }
+        }
     }
     const float inv_t = 1.0f / s.temperature;
     const float best = *std::max_element(row, row + nv);
@@ -270,8 +283,21 @@ int32_t argmax_finite(const float * row, const int64_t nv) {
     return best;
 }
 
+int32_t argmax_allowed(const float * row, const int64_t nv, const text::JsonConstraint & json) {
+    int32_t best = -1;
+    float best_v = -std::numeric_limits<float>::infinity();
+    for (int64_t i = 0; i < nv; ++i) {
+        // the lookup only for a value that would win: a few per row
+        if (std::isfinite(row[i]) && row[i] > best_v && json.allowed((int32_t) i)) {
+            best_v = row[i];
+            best = (int32_t) i;
+        }
+    }
+    return best;
+}
+
 int32_t sample_row(std::vector<float> & logits, const Sampling & s, const std::vector<int32_t> & seq,
-                   std::mt19937_64 & rng) {
+                   std::mt19937_64 & rng, const text::JsonConstraint * json) {
     PenaltyWindow pen;
     if (s.penalizes()) {
         pen.reset(seq, s.penalty_last_n);
@@ -280,10 +306,11 @@ int32_t sample_row(std::vector<float> & logits, const Sampling & s, const std::v
         if (s.penalizes()) {  // llama.cpp applies them before the greedy pick too
             pen.apply(logits.data(), (int64_t) logits.size(), s);
         }
-        return argmax_finite(logits.data(), (int64_t) logits.size());
+        return json != nullptr ? argmax_allowed(logits.data(), (int64_t) logits.size(), *json)
+                               : argmax_finite(logits.data(), (int64_t) logits.size());
     }
     Dist d;
-    distribution(logits.data(), (int64_t) logits.size(), s, pen, d);
+    distribution(logits.data(), (int64_t) logits.size(), s, pen, d, json);
     return draw(d, -1, rng);
 }
 
