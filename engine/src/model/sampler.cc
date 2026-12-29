@@ -122,7 +122,8 @@ void distribution(float * row, const int64_t nv, const Sampling & s, const Penal
         // Only the tokens the cut below can keep are looked up: a row at a low
         // temperature has a few, and the rest never reach the candidates.
         const int32_t top = argmax_allowed(row, nv, *json);
-        const float cut = top >= 0 ? row[top] - 30.0f * s.temperature : 0.0f;
+        // (31, not the cut's 30: the two are rounded differently)
+        const float cut = top >= 0 ? row[top] - 31.0f * s.temperature : 0.0f;
         for (int64_t i = 0; i < nv && top >= 0; ++i) {
             if (row[i] >= cut && !json->allowed((int32_t) i)) {
                 row[i] = -std::numeric_limits<float>::infinity();
