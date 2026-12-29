@@ -671,6 +671,9 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
             return fail("hyper-connection init failed");
         }
         if (qsa_enabled_) {
+            if (qsa_raw_pos0_ + qsa_hist_ != start_pos) {
+                return fail("QSA: the indexer's history does not end where the forward starts");
+            }
             qsa_fwd_pos0_ = qsa_raw_pos0_;
             qsa_fwd_hist_ = qsa_hist_;
         }

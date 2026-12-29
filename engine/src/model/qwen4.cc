@@ -415,7 +415,7 @@ bool Runner::qsa_select(const int64_t il, const LayerWeights & L, const int64_t 
 
 // Undo a verification's QSA state and re-pool the accepted prefix (#573). The
 // backup holds, per layer, the pre-verification history rows and the whole
-// verification's raw keys; blocks [b0, (pre_pos0+accepted)/kpool) are pooled
+// verification's raw keys; blocks [b0, end / kpool) are pooled
 // from them, the rest of the pooled cache is left stale (it is never read
 // before the blocks are completed and pooled again).
 bool Runner::qsa_commit(const int64_t accepted) {
@@ -428,8 +428,7 @@ bool Runner::qsa_commit(const int64_t accepted) {
     }
     const int64_t dim = omph::kernels::kQsaDim;
     const int64_t pre_pos0 = qsa_bak_pre_pos0_;
-    const int64_t pre_hist = qsa_bak_pre_hist_;
-    const int64_t end = pre_pos0 + accepted;
+    const int64_t end = pre_pos0 + qsa_bak_pre_hist_ + accepted;
     int64_t kpool0 = 0;
     for (int64_t il = 0; il < h_.n_layer; ++il) {
         if (qsa_slot_.size() > (size_t) il && qsa_slot_[(size_t) il] >= 0) {
@@ -456,9 +455,8 @@ bool Runner::qsa_commit(const int64_t accepted) {
                          qsa_slot_[(size_t) il] * qsa_blocks_ * dim;
         const int64_t b0 = pre_pos0 / kpool;
         const int64_t b1 = end / kpool;
-        // the backup's row 0 is the first pre-verification history row, at
-        // position pre_pos0 (the incomplete block's start): pre_pos0, not
-        // pre_pos0 - pre_hist, is the backup's first position
+        // the backup's row 0 is the first history row, at position pre_pos0
+        // (the incomplete block's start); the verification's follow the history
         if (!omph::kernels::qsa_pool(bak, layers_[(size_t) il].index_k_norm, pooled, b0, b1,
                                      pre_pos0, kpool, (float) h_.eps, h_.n_rot,
                                      (float) h_.freq_base, nullptr)) {
