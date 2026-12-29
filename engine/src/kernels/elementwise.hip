@@ -322,8 +322,8 @@ namespace {
 
 // One block per (token, stream): the rms over `ne` values and the gamma.
 __global__ void hc_norm_kernel(const float * __restrict__ x, const float * __restrict__ w,
-                               float * __restrict__ out, const long long ne, const long long hc,
-                               const float eps) {
+                               float * __restrict__ out, __half * __restrict__ out16, const long long ne,
+                               const long long hc, const float eps) {
     extern __shared__ float sdata[];
     const long long row = blockIdx.x;
     const long long stream = row % hc;
@@ -345,12 +345,17 @@ __global__ void hc_norm_kernel(const float * __restrict__ x, const float * __res
     }
     const float inv = 1.0f / sqrtf(sdata[0] / (float) ne + eps);
     for (long long i = threadIdx.x; i < ne; i += blockDim.x) {
-        yr[i] = xr[i] * inv * wr[i];
+        const float v = xr[i] * inv * wr[i];
+        yr[i] = v;
+        if (out16 != nullptr) {
+            out16[row * ne + i] = __float2half(v);
+        }
     }
 }
 
 __global__ void hc_gated_mean_kernel(const float * __restrict__ x, const float * __restrict__ gate,
-                                     float * __restrict__ out, const long long ne, const long long hc) {
+                                     __half * __restrict__ y, __half * __restrict__ y_lo, const long long ne,
+                                     const long long hc) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     const long long t = blockIdx.y;
     for (long long d = i; d < ne; d += (long long) blockDim.x * gridDim.x) {
@@ -359,7 +364,10 @@ __global__ void hc_gated_mean_kernel(const float * __restrict__ x, const float *
             const long long k = (t * hc + s) * ne + d;
             acc += x[k] / (1.0f + expf(-gate[k]));
         }
-        out[t * ne + d] = acc / (float) hc;
+        const float v = acc / (float) hc;
+        const __half h = __float2half(v);
+        y[t * ne + d] = h;
+        y_lo[t * ne + d] = __float2half(v - __half2float(h));
     }
 }
 
@@ -410,24 +418,25 @@ __global__ void ple_conv_add_kernel(const float * __restrict__ padded, const flo
 
 } // namespace
 
-bool hc_norm(const float * x, const float * w, float * out, const int64_t tokens, const int64_t ne,
-             const int64_t hc, const float eps, hipStream_t stream) {
+bool hc_norm(const float * x, const float * w, float * out, void * out_f16, const int64_t tokens,
+             const int64_t ne, const int64_t hc, const float eps, hipStream_t stream) {
     if (x == nullptr || w == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
         return false;
     }
     hc_norm_kernel<<<(unsigned) (tokens * hc), kBlock, kBlock * sizeof(float), stream>>>(
-        x, w, out, (long long) ne, (long long) hc, eps);
+        x, w, out, reinterpret_cast<__half *>(out_f16), (long long) ne, (long long) hc, eps);
     return hipGetLastError() == hipSuccess;
 }
 
-bool hc_gated_mean(const float * x, const float * gate, float * out, const int64_t tokens,
+bool hc_gated_mean(const float * x, const float * gate, void * y_f16, void * y_lo_f16, const int64_t tokens,
                    const int64_t ne, const int64_t hc, hipStream_t stream) {
-    if (x == nullptr || gate == nullptr || out == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
+    if (x == nullptr || gate == nullptr || y_f16 == nullptr || y_lo_f16 == nullptr || tokens <= 0 || ne <= 0 || hc <= 0) {
         return false;
     }
     const unsigned gx = (unsigned) std::min<int64_t>((ne + kBlock - 1) / kBlock, 64);
     const dim3 grid(gx, (unsigned) tokens);
-    hc_gated_mean_kernel<<<grid, kBlock, 0, stream>>>(x, gate, out, (long long) ne,
+    hc_gated_mean_kernel<<<grid, kBlock, 0, stream>>>(x, gate, reinterpret_cast<__half *>(y_f16),
+                                                      reinterpret_cast<__half *>(y_lo_f16), (long long) ne,
                                                       (long long) hc);
     return hipGetLastError() == hipSuccess;
 }
@@ -485,15 +494,12 @@ __global__ void hc_broadcast_kernel(const float * __restrict__ x, float * __rest
     }
 }
 
-__global__ void scale_f32_kernel(const float * __restrict__ x, float * __restrict__ out,
-                                 const long long n, const float scale, const int silu) {
+__global__ void silu_f16_kernel(const float * __restrict__ x, __half * __restrict__ out,
+                                const long long n, const float scale) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        float v = x[i] * scale;
-        if (silu) {
-            v = v / (1.0f + expf(-v));
-        }
-        out[i] = v;
+        const float v = x[i] * scale;
+        out[i] = __float2half(v / (1.0f + expf(-v)));
     }
 }
 
@@ -549,13 +555,12 @@ bool hc_broadcast(const float * x, float * out, const int64_t tokens, const int6
     return hipGetLastError() == hipSuccess;
 }
 
-bool scale_f32(const float * x, float * out, const int64_t n, const float scale, const bool silu,
-               hipStream_t stream) {
+bool silu_f16(const float * x, void * out, const int64_t n, const float scale, hipStream_t stream) {
     if (x == nullptr || out == nullptr || n <= 0) {
         return false;
     }
-    scale_f32_kernel<<<(unsigned) ((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
-        x, out, (long long) n, scale, silu ? 1 : 0);
+    silu_f16_kernel<<<(unsigned) ((n + kBlock - 1) / kBlock), kBlock, 0, stream>>>(
+        x, reinterpret_cast<__half *>(out), (long long) n, scale);
     return hipGetLastError() == hipSuccess;
 }
 

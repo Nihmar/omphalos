@@ -24,41 +24,29 @@
 
 namespace omph::model {
 
+// The mixed stream of the T rows in x_ goes to h16_ (what the rounding
+// dropped to h16lo_, which the expert router adds back, #547), the scatter
+// weights to hcinj_ unless `inject` is null.
 bool Runner::hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject,
-                    const int64_t T, float * mixed, float * inj) {
+                    const int64_t T) {
     const int64_t ne = h_.n_embd;
     const int64_t hc = h_.hc;
     const int64_t lr = h_.hc_low_rank;
     const int64_t hcd = hc * ne;
+    auto * xn = static_cast<float *>(xn_);
     // xn[t, s*ne + d] = rms_norm over d of x[t, s*ne + d] * gamma[s*ne + d]
-    if (!omph::kernels::hc_norm(static_cast<const float *>(x_), gamma,
-                                static_cast<float *>(xn_), T, ne, hc, (float) h_.eps, nullptr)) {
-        return fail("hyper-connection norm failed");
-    }
-    if (!omph::kernels::cast_f32_to_f16(static_cast<const float *>(xn_), hcx16_, T * hcd, nullptr)) {
-        return fail("hyper-connection cast failed");
-    }
     // lo = silu(down @ xn / hc); gate = up @ lo; inject @ xn / hc
-    if (!matmul(down, hcx16_, static_cast<float *>(hclo_), lr, hcd, T)) {
-        return fail("hyper-connection down failed");
-    }
-    if (!omph::kernels::scale_f32(static_cast<const float *>(hclo_), static_cast<float *>(hclo_),
-                                  T * lr, 1.0f / (float) hc, true, nullptr)) {
-        return fail("hyper-connection silu failed");
-    }
-    if (!omph::kernels::cast_f32_to_f16(static_cast<const float *>(hclo_), h16_, T * lr, nullptr)) {
-        return fail("hyper-connection lo cast failed");
-    }
-    if (!matmul(up, h16_, static_cast<float *>(hcg_), hcd, lr, T)) {
-        return fail("hyper-connection up failed");
-    }
-    if (inject != nullptr && !omph::kernels::hc_project(inject, static_cast<const float *>(xn_),
-                                                         inj, T, hcd, hc, nullptr)) {
-        return fail("hyper-connection inject failed");
-    }
-    if (!omph::kernels::hc_gated_mean(static_cast<const float *>(xn_), static_cast<const float *>(hcg_),
-                                      mixed, T, ne, hc, nullptr)) {
-        return fail("hyper-connection mean failed");
+    if (!omph::kernels::hc_norm(static_cast<const float *>(x_), gamma, xn, hcx16_, T, ne, hc,
+                                (float) h_.eps, nullptr) ||
+        !matmul(down, hcx16_, static_cast<float *>(hclo_), lr, hcd, T) ||
+        !omph::kernels::silu_f16(static_cast<const float *>(hclo_), h16_, T * lr, 1.0f / (float) hc,
+                                 nullptr) ||
+        !matmul(up, h16_, static_cast<float *>(hcg_), hcd, lr, T) ||
+        (inject != nullptr && !omph::kernels::hc_project(inject, xn, static_cast<float *>(hcinj_), T,
+                                                         hcd, hc, nullptr)) ||
+        !omph::kernels::hc_gated_mean(xn, static_cast<const float *>(hcg_), h16_, h16lo_, T, ne, hc,
+                                      nullptr)) {
+        return fail("hyper-connection mix failed");
     }
     return true;
 }
@@ -69,10 +57,6 @@ bool Runner::hc_combine(const int64_t T, const float * blk, const float * inj) {
         return fail("hyper-connection combine failed");
     }
     return true;
-}
-
-bool Runner::hc_head_mix(const int64_t T, float * mixed) {
-    return hc_mix(hc_head_norm_, hc_head_down_, hc_head_up_, nullptr, T, mixed, nullptr);
 }
 
 // The predecessor token at position pos0 + i - s, or -1 when the history does
@@ -196,9 +180,9 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
     }
     // key and the residual are both normed per stream, then dotted
     if (!omph::kernels::hc_norm(static_cast<const float *>(x_), L.ple_norm_query,
-                                static_cast<float *>(hcg_), T, ne, hc, (float) h_.eps, nullptr) ||
+                                static_cast<float *>(hcg_), nullptr, T, ne, hc, (float) h_.eps, nullptr) ||
         !omph::kernels::hc_norm(static_cast<const float *>(xn_), L.ple_norm_key,
-                                static_cast<float *>(xn_), T, ne, hc, (float) h_.eps, nullptr) ||
+                                static_cast<float *>(xn_), nullptr, T, ne, hc, (float) h_.eps, nullptr) ||
         !omph::kernels::hc_dot(static_cast<const float *>(xn_), static_cast<const float *>(hcg_),
                                static_cast<float *>(hcinj_), T, ne, hc,
                                1.0f / std::sqrt((float) ne), nullptr) ||
@@ -211,7 +195,7 @@ bool Runner::ple_layer(const LayerWeights & L, const int64_t T, const int64_t po
                                            static_cast<const float *>(hcinj_),
                                            static_cast<float *>(hcg_), T, ne, hc, nullptr) ||
         !omph::kernels::hc_norm(static_cast<const float *>(hcg_), L.ple_norm_conv,
-                                static_cast<float *>(ple_norm_), T, ne, hc, (float) h_.eps,
+                                static_cast<float *>(ple_norm_), nullptr, T, ne, hc, (float) h_.eps,
                                 nullptr)) {
         return fail("per-layer embedding norm failed");
     }

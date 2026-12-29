@@ -58,14 +58,16 @@ bool q8_roundtrip_f16(const void * x, void * out, int64_t rows, int64_t k, int b
 // Hyper-connections keep `hc` residual streams of `ne` values per token.
 // The mix's normalized input: out[t, s*ne + d] = x[t, s*ne + d] * rsqrt(mean
 // over d of x^2 + eps) * w[s*ne + d] (w is the [ne, hc] gamma the converter
-// wrote as one vector, stream-major per token like x).
-bool hc_norm(const float * x, const float * w, float * out, int64_t tokens, int64_t ne,
+// wrote as one vector, stream-major per token like x); also as f16 into
+// out_f16 unless null.
+bool hc_norm(const float * x, const float * w, float * out, void * out_f16, int64_t tokens, int64_t ne,
              int64_t hc, float eps, hipStream_t stream);
 
-// The mixed stream: out[t*ne + d] = (1/hc) * sum over s of
-// x[t, s*ne + d] * sigmoid(gate[t, s*ne + d]).
-bool hc_gated_mean(const float * x, const float * gate, float * out, int64_t tokens, int64_t ne,
-                   int64_t hc, hipStream_t stream);
+// The mixed stream: y[t*ne + d] = (1/hc) * sum over s of
+// x[t, s*ne + d] * sigmoid(gate[t, s*ne + d]), in f16; y_lo gets what the
+// rounding dropped, for the expert router (#547).
+bool hc_gated_mean(const float * x, const float * gate, void * y_f16, void * y_lo_f16, int64_t tokens,
+                   int64_t ne, int64_t hc, hipStream_t stream);
 
 // The block output back into every stream: res[t, s*ne + d] +=
 // blk[t*ne + d] * 2 * sigmoid(inject[t*hc + s]) (2*sigmoid centres the weights
@@ -93,9 +95,8 @@ bool ple_conv_add(const float * padded, const float * w, const float * hidden,
 bool hc_broadcast(const float * x, float * out, int64_t tokens, int64_t ne, int64_t hc,
                   hipStream_t stream);
 
-// out[i] = x[i] * scale, then (silu) out = v / (1 + exp(-v)) when `silu`.
-bool scale_f32(const float * x, float * out, int64_t n, float scale, bool silu,
-               hipStream_t stream);
+// v = x[i] * scale, out[i] = v / (1 + exp(-v)) in f16.
+bool silu_f16(const float * x, void * out, int64_t n, float scale, hipStream_t stream);
 
 // out[t*hc + s] = scale * sum over d of a[t, s*ne + d] * b[t, s*ne + d]: the
 // per-stream dot of the per-layer embedding's key and query.

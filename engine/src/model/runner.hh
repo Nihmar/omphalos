@@ -329,17 +329,14 @@ private:
 
     // --- qwen4exp (#573) ---
     // One hyper-connection mix: xn = grouped_norm(res, gamma); lo = silu(down
-    // @ xn / hc); gate = up @ lo; mixed = mean over the streams of
-    // xn * sigmoid(gate); inj = inject @ xn / hc. `mixed` is T x ne, `inj` T x hc.
-    bool hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject,
-                const int64_t T, float * mixed, float * inj);
+    // @ xn / hc); gate = up @ lo; h16_ + h16lo_ = mean over the streams of
+    // xn * sigmoid(gate); hcinj_ = inject @ xn / hc.
+    bool hc_mix(const float * gamma, const Mat & down, const Mat & up, const float * inject, int64_t T);
     // res[t, s*ne + d] += blk[t*ne + d] * 2 * sigmoid(inj[t*hc + s]).
     bool hc_combine(const int64_t T, const float * blk, const float * inj);
     // The per-layer embedding of layer il: res_hc += gated + conv(gated).
     bool ple_layer(const LayerWeights & L, const int64_t T, const int64_t pos0,
                    const std::vector<int32_t> & toks);
-    // The final hyper-connection head (the output norm), into `mixed` (T x ne).
-    bool hc_head_mix(const int64_t T, float * mixed);
     // The PLE table's rows for this forward, dequantized into ple_emb (T x
     // n_heads*head_dim).
     bool ple_gather(const std::vector<int32_t> & toks, int64_t T, int64_t pos0);
@@ -570,7 +567,6 @@ private:
     void * hcg_ = nullptr;     // T x hc*ne: the up projection's gate
     void * hclo_ = nullptr;    // T x hc_low_rank
     void * hcinj_ = nullptr;   // T x hc
-    void * mixed_ = nullptr;   // T x ne: the mixed stream
     // The per-layer embedding table stays in the file (10.7 GiB): one gather
     // of n_heads rows per token, read on demand (page cache) and dequantized.
     const omph::gguf::TensorInfo * ple_tb_ = nullptr;

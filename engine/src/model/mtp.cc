@@ -96,10 +96,7 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
         }
         // the block's attention is one of the model's hyper-connection layers
         qsa_cur_ = nullptr;
-        if (!hc_mix(L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inject, T,
-                    static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
-            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
-                                            nullptr)) {
+        if (!hc_mix(L0.hc_attn_norm, L0.hc_attn_down, L0.hc_attn_up, L0.hc_attn_inject, T)) {
             return fail("mtp: attention mix failed");
         }
         // the drafter's indexer (#573): the fill advances its pooled keys, a
@@ -155,10 +152,7 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
         if (!hc_combine(T, static_cast<const float *>(blk_), static_cast<const float *>(hcinj_))) {
             return false;
         }
-        if (!hc_mix(L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inject, T,
-                    static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
-            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
-                                            nullptr) ||
+        if (!hc_mix(L0.hc_ffn_norm, L0.hc_ffn_down, L0.hc_ffn_up, L0.hc_ffn_inject, T) ||
             !moe_ffn(L0, T)) {
             return fail("mtp: ffn failed");
         }
@@ -200,12 +194,11 @@ bool Runner::mtp_block(const int32_t * toks, const float * h_in, const int64_t p
     // g = the head mix of the last row: the draft's logits, and the h of a
     // chained draft (qwen4: the block's raw HC residual, as in graph_mtp)
     if (h_.qwen4()) {
-        if (!hc_mix(mtp_head_gamma_, mtp_head_down_, mtp_head_up_, nullptr, T,
-                    static_cast<float *>(mixed_), nullptr) ||
+        if (!hc_mix(mtp_head_gamma_, mtp_head_down_, mtp_head_up_, nullptr, T) ||
             hipMemcpy(mtp_g_, static_cast<const uint8_t *>(x_) + (size_t) (T - 1) * mtp_h_size() * 4,
                       (size_t) mtp_h_size() * 4, hipMemcpyDeviceToDevice) != hipSuccess ||
-            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_) + (T - 1) * ne,
-                                            h16_, ne, nullptr)) {
+            (T > 1 && hipMemcpy(h16_, static_cast<const uint8_t *>(h16_) + (size_t) (T - 1) * ne * 2,
+                                (size_t) ne * 2, hipMemcpyDeviceToDevice) != hipSuccess)) {
             return fail("mtp: head failed");
         }
     } else {

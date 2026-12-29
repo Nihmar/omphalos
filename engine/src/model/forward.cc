@@ -684,10 +684,7 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
                 continue;  // ablation only
             }
             timer_block_.start();
-            if (!hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, T,
-                        static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
-                !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
-                                                nullptr)) {
+            if (!hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, T)) {
                 return fail("hyper-connection attn mix failed");
             }
             if (L.recurrent) {
@@ -708,10 +705,7 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
             if (env_.skip_ffn) {
                 continue;
             }
-            if (!hc_mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, T,
-                        static_cast<float *>(mixed_), static_cast<float *>(hcinj_)) ||
-                !omph::kernels::cast_f32_to_f16(static_cast<const float *>(mixed_), h16_, T * ne,
-                                                nullptr)) {
+            if (!hc_mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, T)) {
                 return fail("hyper-connection ffn mix failed");
             }
             if (!moe_ffn(L, T)) {
@@ -926,9 +920,7 @@ bool Runner::lm_head(const int64_t T, std::vector<float> & logits, int32_t * gre
     }
     if (h_.qwen4()) {
         // the final hyper-connection mix *is* the output norm (#573)
-        if (!hc_head_mix(T, static_cast<float *>(cur_)) ||
-            !omph::kernels::cast_f32_to_f16(static_cast<const float *>(cur_), h16_, T * ne,
-                                            nullptr)) {
+        if (!hc_mix(hc_head_norm_, hc_head_down_, hc_head_up_, nullptr, T)) {
             return fail("output head failed");
         }
     } else if (!omph::kernels::rms_norm(static_cast<const float *>(x_), out_norm_,

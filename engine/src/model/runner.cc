@@ -467,7 +467,6 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&hcg_, T * h_.hc * ne * 4);
         alloc(&hclo_, T * h_.hc_low_rank * 4);
         alloc(&hcinj_, T * h_.hc * 4);
-        alloc(&mixed_, T * ne * 4);
         alloc(&hcx16_, T * h_.hc * ne * 2);
         // the per-layer embedding's temporaries (the conv padding fits the batch)
         alloc(&ple_norm_, T * h_.hc * ne * 4);
