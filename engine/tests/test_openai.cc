@@ -160,6 +160,23 @@ int main() {
           "sharp terse off drops the terse system block: %s", sharp_off.prompt.substr(0, 40).c_str());
     CHECK(rejects(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"max"})"),
           "the original template still refuses Sharp's aliases");
+    // #578: Qwen4's own effort levels, OpenAI's names mapped onto them, and thinking
+    // off by either spelling (the parser must start in the content)
+    omph::server::Defaults qwen4;
+    qwen4.chat_template = omph::text::ChatTemplate::Qwen4;
+    const auto effort = [&](const std::string & sw) {
+        const Job q = omph::server::parse_request(
+            Json::parse(R"({"messages":[{"role":"user","content":"Hi"}],)" + sw + "}"), true, qwen4);
+        const size_t at = q.prompt.find("is set to ") + 10;
+        return q.prompt.substr(at, q.prompt.find('.', at) - at) + (q.thinking ? " open" : " closed");
+    };
+    CHECK(effort(R"("reasoning_effort":"medium")") == "high open" && effort(R"("reasoning_effort":"high")") == "high open" &&
+              effort(R"("reasoning_effort":"xhigh")") == "xhigh open" && effort(R"("reasoning_effort":"low")") == "low open",
+          "qwen4: efforts");
+    CHECK(effort(R"("reasoning_effort":"none")") == "off closed" && effort(R"("reasoning_effort":"off")") == "off closed" &&
+              effort(R"("chat_template_kwargs":{"reasoning_effort":"off"})") == "off closed" &&
+              effort(R"("chat_template_kwargs":{"enable_thinking":false})") == "off closed",
+          "qwen4: thinking off");
     j = omph::server::parse_request(Json::parse(R"({"prompt":[[1,2,3]],"echo":true})"), false, {});
     CHECK(!j.chat && j.prompt_ids == std::vector<int32_t>({1, 2, 3}) && j.echo, "completions: token ids");
     CHECK(rejects(R"({"prompt":["a","b"]})", false), "completions: a batch of two");

@@ -54,10 +54,12 @@ bool flag(const Json & body, const char * key, bool fallback) {
 
 // OpenAI's reasoning_effort to the template's (xhigh / medium / low), or
 // "off" for "none" / "minimal"
-std::string effort(const Json & v) {
+// Qwen4's template has levels of its own, low / high (its default) / xhigh (#578).
+std::string effort(const Json & v, const bool qwen4) {
     if (!v.is_string()) bad("reasoning_effort must be a string", "reasoning_effort");
     const std::string & e = v.as_string();
-    if (e == "none" || e == "minimal") return "off";
+    if (e == "none" || e == "minimal" || (qwen4 && e == "off")) return "off";
+    if (qwen4 && (e == "medium" || e == "high")) return "high";
     if (e == "low" || e == "medium" || e == "xhigh") return e;
     if (e == "high") return "xhigh";
     bad("unsupported reasoning_effort " + e, "reasoning_effort");
@@ -283,7 +285,7 @@ Job parse_request(const Json & body, const bool chat, const Defaults & defaults)
             }
             req.set("reasoning_effort", Json::string(e));
         } else {
-            const std::string e = effort(*v);
+            const std::string e = effort(*v, defaults.chat_template == text::ChatTemplate::Qwen4);
             if (e == "off") {
                 req.set("enable_thinking", Json::boolean(false));
             } else {
@@ -294,14 +296,17 @@ Job parse_request(const Json & body, const bool chat, const Defaults & defaults)
     if (const Json * v = req.find("enable_thinking"); v != nullptr && !v->is_bool()) {
         bad("enable_thinking must be a boolean", "chat_template_kwargs");
     }
-    const Json * et = req.find("enable_thinking");
-    job.thinking = et == nullptr || et->as_bool();
     try {
         job.prompt_segments = text::render_chat_segments(req, defaults.chat_template);
         job.prompt = text::join_segments(job.prompt_segments);
     } catch (const std::runtime_error & e) {
         bad(e.what(), "messages");
     }
+    // the output starts inside the reasoning when the prompt leaves <think>
+    // open: every switch of every template shows there (#578)
+    size_t end = job.prompt.size();
+    while (end > 0 && is_space(job.prompt[end - 1])) --end;
+    job.thinking = end >= 7 && job.prompt.compare(end - 7, 7, "<think>") == 0;
     return job;
 }
 
