@@ -80,6 +80,7 @@
 #   base c9ba9f0, ctx 202752, 200,000 tokens: prefill 496.4 s  30.3 ms/token  load 16,135  peak 16,179 MiB
 #   2434993, the same                         132.2           18.0           15,801       15,840
 #   2434993, K4 on every layer (OMPH_KV_K4=1) 132.6           17.6           15,829       15,874
+#   a334c72 (with the JSON constraint merged), ctx 131072, 128,000 tokens: 79.1 s, 16.0 ms, 15,933 / 15,974 MiB
 #   2434993, ctx 262144, 250,000 tokens       173.1           18.6           15,845       15,887
 #
 # == UD-Q3_K_XL (2434993 against base)

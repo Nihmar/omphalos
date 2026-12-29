@@ -295,7 +295,7 @@ that is chosen.
 Greedy, the default KV mix, desktop active. `bench/results/qwen4-speed-578.txt`
 has the conditions, every row and what each change of #578 brought (the numbers
 before it: `qwen4-launch-576.txt`, `qwen4-context-576.txt`); every decode and
-prefill cell is one warm `omph-run`, the 200,000-token rows and the context table
+prefill cell is one warm `omph-run`, the 128,000-token and longer rows and the context table
 `tools/check_max_context.py` without the n-gram drafts (the page cache is the
 caveat at the end).
 
@@ -306,6 +306,7 @@ What a step costs:
 | decode, 512-token context | 11.8 | 85 t/s (plain: 15.9) |
 | decode, 12,429-token context | 13.7 | 73 t/s (plain: 17.5) |
 | decode, 32,768-token context | 13.1-13.8 | 72-76 t/s |
+| decode, 128,000-token context | 16.0 | 63 t/s |
 | decode, 200,000-token context | 18.0 | 56 t/s |
 | decode, 250,000-token context | 18.6 | 54 t/s |
 | a 512-token prefill | 0.39 s | 1301 t/s, warm file pages |
@@ -317,6 +318,7 @@ Prefill of a fresh prompt, by chunk:
 | 512 | 1301 t/s | |
 | 12,429 | 1353 t/s | |
 | 32,768 | 1315 t/s | 1954 t/s |
+| 128,000 | | 1617 t/s |
 | 200,000 | | 1513 t/s |
 | 250,000 | | 1444 t/s |
 
@@ -331,6 +333,7 @@ The card, the desktop included, greedy, one MTP draft per step
 
 | `--ctx` | prompt + generated | VRAM after load | VRAM peak | GTT peak | prefill | decode |
 |---|---:|---:|---:|---:|---:|---:|
+| 131,072, `--chunk 2048` | 128,000 + 128 | 15,933 MiB | 15,974 MiB | 232 MiB | 1617 t/s (79 s) | 63 t/s |
 | 202,752, `--chunk 2048` | 200,000 + 128 | 15,801 MiB | 15,840 MiB | 336 MiB | 1513 t/s (132 s) | 56 t/s |
 | the same, `OMPH_KV_K4=1` | 200,000 + 128 | 15,829 MiB | 15,874 MiB | 338 MiB | 1509 t/s (133 s) | 57 t/s |
 | 262,144, `--chunk 2048` | 250,000 + 64 | 15,845 MiB | 15,887 MiB | 338 MiB | 1444 t/s (173 s) | 54 t/s |
