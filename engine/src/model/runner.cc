@@ -195,13 +195,16 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     const int64_t ffn_n = std::max(std::max(h_.n_ff, std::max(std::max(h_.n_ff_exp, h_.n_ff_shexp),
                                                                               h_.ssm_inner)),
                                                    topk * h_.n_ff_exp);
+                    // a last-row head with a GEMV never takes head_chunked (#578)
+                    const omph::gguf::TensorInfo * head = file_.tensor("output.weight");
+                    const bool rows_head = use_gemv && last_logits_only && head != nullptr && has_gemv_type(head->type);
                     const int64_t streams = h_.qwen4() ? h_.hc : 1;  // of x_ and the MTP h rows
                     const int64_t mtp_rows = mtp ? streams * ne * 4 : 0;
                     const int64_t per_token = (3 + streams) * ne * 4 + 2 * ne * 2 + fused * 4 + ssm_v * 4 + 2 * attn_q * 4 +
                                               2 * attn_kv * 4 + ffn_n * (4 + 4 + 2) +
                                               topk * (4 + ne * 4 + ne * 2 + ne * 4 + 4 + 4) + h_.n_expert * 4 +
                                               (h_.n_layer + 1) * topk * 4 + mtp_rows +
-                                              std::min<int64_t>(h_.n_vocab, 32768) * 4;
+                                              (rows_head ? 0 : std::min<int64_t>(h_.n_vocab, 32768) * 4);
                     const int64_t gdn = h_.ssm_n_vh > 0
                                             ? (omph::kernels::gdn_work_floats(T, h_.ssm_n_vh, h_.ssm_n_kh) +
                                                omph::kernels::gdn_wy_floats(T, h_.ssm_n_vh, h_.ssm_n_kh)) * 4 *

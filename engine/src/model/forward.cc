@@ -905,20 +905,40 @@ bool Runner::forward(const std::vector<int32_t> & toks, std::vector<float> & log
     return true;
 }
 
+// The head's logits of T <= kHeadRows rows of x16 into logits_, each row the
+// decode's GEMV result bit for bit: 5..16 tokens in one read of the head
+// (#244), else four at a time (Q4_K) or one launch per row (#496).
+bool Runner::head_rows(const void * x16, const int64_t T) {
+    const int64_t ne = h_.n_embd;
+    const int64_t nv = h_.n_vocab;
+    const uint32_t ht = head_.gemv->type;
+    if ((ht != 12 || T > 4) &&
+        omph::kernels::gemv_tokens(ht, head_.dev, x16, static_cast<float *>(logits_), nv, ne, (int) T, nullptr)) {
+        return true;
+    }
+    for (int64_t t0 = 0, n = 0; t0 < T; t0 += n) {
+        n = ht == 12 ? std::min<int64_t>(4, T - t0) : 1;
+        const uint8_t * x = static_cast<const uint8_t *>(x16) + t0 * ne * 2;
+        float * y = static_cast<float *>(logits_) + t0 * nv;
+        if (!(n > 1 ? omph::kernels::gemv_multi(12, head_.dev, x, y, nv, ne, (int) n, nullptr)
+                    : gemv_one(ht, head_.dev, x, y, nv, ne, nullptr))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Final norm and lm_head of the T rows in h16_, into `logits` on the host
 // (or, with `greedy` on a single-token GEMV step, only the argmax). Returns
 // once the results are on the host.
 bool Runner::lm_head(const int64_t T, std::vector<float> & logits, int32_t * greedy) {
     const int64_t ne = h_.n_embd;
-    // The fast paths (the device argmax of a decode step, four verification rows
-    // per weight read) are written for a Q4_K head, GGUF type 12; any other type
-    // goes through head_chunked, which dequantizes 32768 rows per vocabulary
-    // chunk on every call. Say it once instead of looking like a mystery (#315).
-    if (head_.gemv != nullptr && head_.gemv->type != 12 && !head_type_warned_) {
+    // A head type without a GEMV goes through head_chunked, which dequantizes
+    // 32768 rows per vocabulary chunk on every call. Say it once instead of
+    // looking like a mystery (#315).
+    if (head_.gemv != nullptr && !has_gemv_type(head_.gemv->type) && !head_type_warned_) {
         head_type_warned_ = true;
-        std::fprintf(stderr,
-                     "lm_head: type %u takes the chunked f16 path (the fast paths are for Q4_K)\n",
-                     head_.gemv->type);
+        std::fprintf(stderr, "lm_head: type %u takes the chunked f16 path (no GEMV for it)\n", head_.gemv->type);
     }
     if (h_.qwen4()) {
         // the final hyper-connection mix *is* the output norm (#573)
@@ -968,40 +988,14 @@ bool Runner::lm_head(const int64_t T, std::vector<float> & logits, int32_t * gre
         return head_chunked(xlast, 1, logits.data());
     }
     logits.resize((size_t) T * h_.n_vocab);
-    // Small-batch head: for a Q4_K head with 2+ tokens, run four tokens per
-    // weight read instead of materializing f16 (PLAN.md §10.1's N = 1..5),
-    // kHeadRows (a multiple of 4) rows at a time into logits_, then out.
+    // Small-batch head: a few tokens per weight read instead of materializing
+    // f16 (PLAN.md §10.1's N = 1..5), kHeadRows rows at a time into logits_.
     // A verification (#122, #126): every row's greedy token on the device, 8
     // bytes per row back instead of 1 MB of logits.
     if (verifying_ && verify_argmax_ != nullptr && use_gemv_ && T <= kVerifyRowsMax &&
         head_.gemv != nullptr && has_gemv_type(head_.gemv->type)) {
-        const uint32_t ht = head_.gemv->type;
-        // 5..16 tokens: one read of the 682 MB head (#244); fewer: four at a time.
-        // Another tile type (the second model's Q6_K head, #496): its 1..16-token
-        // tile GEMV, else one launch per row - either way each row is the
-        // decode's GEMV result, never the chunked f16 path (~10 ms a verification)
-        bool one = (ht != 12 || T > 4) && omph::kernels::gemv_tokens(ht, head_.dev, h16_,
-                                                                     static_cast<float *>(logits_),
-                                                                     h_.n_vocab, ne, (int) T, nullptr);
-        for (int64_t t = 0; t < T && !one && ht != 12; ++t) {
-            if (!gemv_one(ht, head_.dev, static_cast<const uint8_t *>(h16_) + t * ne * 2,
-                          static_cast<float *>(logits_) + t * h_.n_vocab, h_.n_vocab, ne, nullptr)) {
-                return fail("lm_head (verify) failed");
-            }
-        }
-        one = one || ht != 12;
-        for (int64_t t0 = 0; t0 < T && !one;) {
-            const int64_t n = std::min<int64_t>(4, T - t0);
-            const uint8_t * x = static_cast<const uint8_t *>(h16_) + t0 * ne * 2;
-            float * y = static_cast<float *>(logits_) + t0 * h_.n_vocab;
-            const bool ok = n > 1 ? omph::kernels::gemv_multi(12, head_.dev, x, y, h_.n_vocab, ne,
-                                                              (int) n, nullptr)
-                                  : omph::kernels::gemv_q4k(head_.dev, x, y, h_.n_vocab, ne,
-                                                            nullptr);
-            if (!ok) {
-                return fail("lm_head (verify) failed");
-            }
-            t0 += n;
+        if (!head_rows(h16_, T)) {
+            return fail("lm_head (verify) failed");
         }
         auto * keys = static_cast<unsigned long long *>(spec_keys_);
         for (int64_t t = 0; t < T; ++t) {
@@ -1021,22 +1015,11 @@ bool Runner::lm_head(const int64_t T, std::vector<float> & logits, int32_t * gre
         logits.clear();
         return true;
     }
-    if (gemv_path(T) && head_.gemv != nullptr && head_.gemv->type == 12) {
+    if (gemv_path(T) && head_.gemv != nullptr && has_gemv_type(head_.gemv->type)) {
         for (int64_t r0 = 0; r0 < T; r0 += kHeadRows) {
             const int64_t rows = std::min<int64_t>(kHeadRows, T - r0);
-            for (int64_t t0 = 0; t0 < rows;) {
-                const int64_t n = std::min<int64_t>(4, rows - t0);
-                const uint8_t * x = static_cast<const uint8_t *>(h16_) + (r0 + t0) * ne * 2;
-                float * y = static_cast<float *>(logits_) + t0 * h_.n_vocab;
-                // up to four tokens per read of the 682 MB head (#126)
-                const bool ok =
-                    n > 1 ? omph::kernels::gemv_multi(12, head_.dev, x, y, h_.n_vocab, ne, (int) n,
-                                                      nullptr)
-                          : omph::kernels::gemv_q4k(head_.dev, x, y, h_.n_vocab, ne, nullptr);
-                t0 += n;
-                if (!ok) {
-                    return fail("lm_head batch4 failed");
-                }
+            if (!head_rows(static_cast<const uint8_t *>(h16_) + r0 * ne * 2, rows)) {
+                return fail("lm_head (rows) failed");
             }
             if (!copy_logits(logits.data() + r0 * h_.n_vocab, rows)) {
                 return false;

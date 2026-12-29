@@ -140,6 +140,12 @@ def main() -> None:
         with urllib.request.urlopen(req, timeout=3600) as r:
             res = json.loads(r.read())
         wall = time.time() - t0
+        # a sampled request takes other buffers than a greedy one: with a Q8_0 head they
+        # did not fit any more and every temperature > 0 answered 500 (#578)
+        body |= {"prompt": ids[:64], "max_tokens": 8, "temperature": 0.6}
+        req = urllib.request.Request(url + "/v1/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=600).read()
         peak.stop = True
         peak.join(timeout=2)
         tm = res.get("timings", {})

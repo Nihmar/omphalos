@@ -293,6 +293,7 @@ private:
     // (or, with `greedy` on a single-token GEMV step, only the argmax). Returns
     // once the results are on the host.
     bool lm_head(const int64_t T, std::vector<float> & logits, int32_t * greedy);
+    bool head_rows(const void * x16, int64_t T);
 
     // The first `rows` rows of logits_ to the host (synchronous).
     bool copy_logits(float * dst, const int64_t rows);
