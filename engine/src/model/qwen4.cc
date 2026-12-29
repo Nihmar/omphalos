@@ -110,11 +110,14 @@ bool Runner::ple_gather(const int32_t * toks, const int64_t T, const int64_t pos
                     return fail("per-layer embedding row outside the table");
                 }
                 rows_out[i * n_heads + hi] = (int32_t) row;
+                file_.will_need(*ple_tb_, (size_t) row * (size_t) ple_row_bytes_, (size_t) ple_row_bytes_);
             }
         }
     }
-    // read the quantized rows, then one dequantize of all of them. The
-    // forward's earlier rows may still be read by the device: these go after.
+    // read the quantized rows (all announced above: one at a time from a cold
+    // page cache they cost 132 us each, together 17, #578), then one
+    // dequantize of all of them. The forward's earlier rows may still be
+    // read by the device: these go after them.
     auto * host = static_cast<uint8_t *>(ple_host_) + (size_t) (at * n_heads) * (size_t) ple_row_bytes_;
     for (int64_t r = 0; r < n_rows; ++r) {
         file_.read_data(*ple_tb_, (size_t) ple_rows_[(size_t) r] * (size_t) ple_row_bytes_,

@@ -119,6 +119,9 @@ public:
     // memory, so the page cache is pure overhead on a 32 GiB .omph; #573).
     void read_data(const TensorInfo & t, uint64_t from, void * dst, size_t n,
                    bool drop = false) const;
+    // Announce a read_data() of the same bytes to come (#578): the kernel starts
+    // the I/O and returns, so a batch of small reads is served in parallel.
+    void will_need(const TensorInfo & t, uint64_t from, size_t n) const;
     // Tell the kernel not to read ahead this tensor (#573): the per-layer
     // embedding table is read a few 72-byte rows at a time, and the default
     // readahead turned a 12k-token prefill into tens of GiB of page cache.

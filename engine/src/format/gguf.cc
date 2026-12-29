@@ -186,6 +186,13 @@ uint64_t type_nbytes(uint32_t type, const std::vector<uint64_t> & ne) {
     return n;
 }
 
+void File::will_need(const TensorInfo & t, const uint64_t from, const size_t n) const {
+    if (t.shard < shards_.size() && shards_[t.shard].fd >= 0) {
+        (void) ::posix_fadvise(shards_[t.shard].fd, (off_t) (shards_[t.shard].data_offset + t.offset + from),
+                               (off_t) n, POSIX_FADV_WILLNEED);
+    }
+}
+
 void File::advise_random(const TensorInfo & t) const {
     if (t.shard >= shards_.size() || shards_[t.shard].fd < 0) {
         return;
