@@ -239,6 +239,13 @@ struct Qwen4Renderer {
                 name = call.has("name") ? print(call.get("name")) : "";
                 args = call.find("arguments");
             }
+            // an OpenAI-style string of JSON arguments is parsed first (the
+            // template itself takes a mapping only, #578)
+            Json parsed;
+            if (args != nullptr && args->is_string() && !trim(args->as_string()).empty()) {
+                parsed = Json::parse(args->as_string());
+                args = &parsed;
+            }
             add("<tool_call>\n<function=");
             add(name, false);
             add(">\n");

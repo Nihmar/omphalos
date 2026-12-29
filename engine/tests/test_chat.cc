@@ -191,6 +191,20 @@ int main() {
     if (omph_test::failures == 0) {
         std::printf("test_chat: all checks passed\n");
     }
+    // Qwen4 (#578): an OpenAI client sends the arguments as a string of JSON, and its
+    // next turn must render as with a mapping
+    const auto qwen4_call = [](const std::string & arguments) {
+        return omph::text::render_chat(
+            Json::parse(R"JS({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":null,
+                "tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":)JS" +
+                        arguments + R"JS(}}]},{"role":"tool","tool_call_id":"a","content":"ok"}]})JS"),
+            omph::text::ChatTemplate::Qwen4);
+    };
+    const std::string as_text = qwen4_call(R"JS("{\"city\": \"Roma\", \"days\": 3}")JS");
+    CHECK(as_text == qwen4_call(R"JS({"city":"Roma","days":3})JS") &&
+              as_text.find("<parameter=city>\nRoma\n</parameter>\n<parameter=days>\n3\n</parameter>") !=
+                  std::string::npos,
+          "qwen4: arguments as a JSON string: [%s]", as_text.c_str());
     // the Qwen3.5 template (Ornith, #497): an empty system turn is written, no
     // reasoning-effort prompt, and an earlier assistant turn's </think> text
     // loses its reasoning (preserve_thinking unset)
