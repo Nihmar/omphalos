@@ -395,7 +395,7 @@ def run_timings_checks(url: str) -> None:
                                  # long enough that the decode crosses the 3-s
                                  # progress cadence, so the --log-json check
                                  # below has a decode event to find (#304/#395)
-                                 "max_tokens": 200, "stream": True, "timings_per_token": True,
+                                 "max_tokens": 400, "stream": True, "timings_per_token": True,
                                  "return_progress": True})
     timed = [c["timings"] for c in chunks if "timings" in c]
     timeline = [int(t["predicted_n"]) for t in timed]
