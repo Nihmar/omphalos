@@ -200,17 +200,21 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
                     const bool rows_head = use_gemv && last_logits_only && head != nullptr && has_gemv_type(head->type);
                     const int64_t streams = h_.qwen4() ? h_.hc : 1;  // of x_ and the MTP h rows
                     const int64_t mtp_rows = mtp ? streams * ne * 4 : 0;
-                    const int64_t per_token = (3 + streams) * ne * 4 + 2 * ne * 2 + fused * 4 + ssm_v * 4 + 2 * attn_q * 4 +
-                                              2 * attn_kv * 4 + ffn_n * (4 + 4 + 2) +
-                                              topk * (4 + ne * 4 + ne * 2 + ne * 4 + 4 + 4) + h_.n_expert * 4 +
+                    // the experts' output rows, which the attention and the delta-net
+                    // borrow when theirs fit (#578)
+                    const int64_t rows = topk * ne * 4;
+                    const int64_t attn_own = 2 * (attn_q + attn_kv) * 4 <= rows ? 0 : 2 * (attn_q + attn_kv) * 4;
+                    const int64_t per_token = (3 + streams) * ne * 4 + 2 * ne * 2 + fused * 4 + ssm_v * 4 + attn_own +
+                                              ffn_n * (4 + 4 + 2) + 2 * rows + topk * 12 + h_.n_expert * 4 +
                                               (h_.n_layer + 1) * topk * 4 + mtp_rows +
                                               (rows_head ? 0 : std::min<int64_t>(h_.n_vocab, 32768) * 4);
-                    const int64_t gdn = h_.ssm_n_vh > 0
-                                            ? (omph::kernels::gdn_work_floats(T, h_.ssm_n_vh, h_.ssm_n_kh) +
-                                               omph::kernels::gdn_wy_floats(T, h_.ssm_n_vh, h_.ssm_n_kh)) * 4 *
-                                                  (T - 512) / T
-                                            : 0;
-                    act_bytes = per_token * (T - 512) + gdn;
+                    act_bytes = per_token * (T - 512);
+                    if (h_.ssm_n_vh > 0) {
+                        for (const int64_t gdn : {omph::kernels::gdn_work_floats(T, h_.ssm_n_vh, h_.ssm_n_kh) * 4,
+                                                  omph::kernels::gdn_wy_floats(T, h_.ssm_n_vh, h_.ssm_n_kh) * 4}) {
+                            act_bytes += gdn <= rows * T ? 0 : gdn / T * (T - 512);
+                        }
+                    }
                 }
                 if (env_.timing) {
                     std::fprintf(stderr, "expert budget: margin %lld + context %lld + chunk %lld MiB\n",
@@ -488,10 +492,6 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     }
     alloc(&fused_, T * fused * 4);
     alloc(&z_, T * ssm_v * 4);
-    alloc(&q_, T * attn_q * 4);
-    alloc(&gate_, T * attn_q * 4);
-    alloc(&k_, T * attn_kv * 4);  // attention only: the delta-net reads qkv itself
-    alloc(&v_, T * attn_kv * 4);
     // The FFN scratch: the dense width, or on an expert model (#493, where
     // n_ff is 0) the widest of the expert / shared FFN and the delta-net's
     // output, which the GDN writes into the same buffer (out16, ssm_inner per
@@ -504,6 +504,7 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     alloc(&ffn1_, T * ffn_n_ * 4);
     alloc(&ffn2_, T * ffn_n_ * 4);
     alloc(&ffn16_, T * ffn_n_ * 2);
+    const size_t moe_rows = h_.moe() ? (size_t) T * h_.n_expert_used * ne * 4 : 0;  // moe_down_, moe_xo_
     if (h_.moe()) {
         moe_ids_stride_ = T * h_.n_expert_used;
         alloc(&moe_ids_, (size_t) moe_eptr_host_.size() / 3 / (size_t) h_.n_expert * (size_t) moe_ids_stride_ *
@@ -511,8 +512,8 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&moe_w_, (size_t) T * h_.n_expert_used * sizeof(float));
         // the batched path keeps one down output per gathered row (#494)
         alloc(&moe_down_, (size_t) T * h_.n_expert_used * ne * 4);
-        alloc(&moe_xg_, (size_t) T * h_.n_expert_used * ne * 2);
         alloc(&moe_xo_, (size_t) T * h_.n_expert_used * ne * 4);
+        moe_xg_ = moe_xo_;  // read by gate / up, before the first write of xo (#578)
         alloc(&moe_xgi_, (size_t) T * h_.n_expert_used * sizeof(int));
         alloc(&moe_slot_, (size_t) T * h_.n_expert_used * sizeof(int));
         alloc(&moe_off_, ((size_t) h_.n_expert + 1) * sizeof(int));
@@ -523,6 +524,23 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
         alloc(&moe_act_, ((size_t) h_.n_expert + 1) * sizeof(int));
         moe_host_ids_.resize((size_t) T * h_.n_expert_used);
         moe_counts_.resize((size_t) h_.n_expert);
+    }
+    // Attention only (the delta-net reads qkv itself): an expert model's live in
+    // the experts' output rows, which a layer writes after its attention (#578).
+    {
+        const size_t q_row = (size_t) T * attn_q * 4;
+        const size_t kv_row = (size_t) T * attn_kv * 4;
+        if (2 * (q_row + kv_row) <= moe_rows) {
+            q_ = moe_down_;
+            gate_ = static_cast<uint8_t *>(q_) + q_row;
+            k_ = static_cast<uint8_t *>(gate_) + q_row;
+            v_ = static_cast<uint8_t *>(k_) + kv_row;
+        } else {
+            alloc(&q_, q_row);
+            alloc(&gate_, q_row);
+            alloc(&k_, kv_row);
+            alloc(&v_, kv_row);
+        }
     }
     last_logits_only_ = last_logits_only;
     // The head's rows go to the host in batches of kHeadRows: a whole chunk
@@ -757,11 +775,12 @@ Runner::Runner(const std::string & path, const int64_t max_tokens, const bool us
     if (h_.moe() && h_.ssm_n_vh > 0) {
         const int64_t work = omph::kernels::gdn_work_floats(T, h_.ssm_n_vh, h_.ssm_n_kh);
         const int64_t wy = omph::kernels::gdn_wy_floats(T, h_.ssm_n_vh, h_.ssm_n_kh);
-        if (work * 4 > T * ffn_n_ * 4) {
-            alloc(&gdn_work_, (size_t) work * 4);
+        // ... in the experts' output rows, like the attention's buffers (#578)
+        if (work > T * ffn_n_) {
+            gdn_work_ = (size_t) work * 4 <= moe_rows ? moe_down_ : mem_.device((size_t) work * 4);
         }
-        if ((size_t) wy * 4 > (size_t) T * ffn_n_ * 4) {
-            alloc(&gdn_wy_, (size_t) wy * 4);
+        if (wy > T * ffn_n_) {
+            gdn_wy_ = (size_t) wy * 4 <= moe_rows ? moe_xo_ : mem_.device((size_t) wy * 4);
         }
     }
     // Delta-net state + the two conv tails, for the recurrent layers only
