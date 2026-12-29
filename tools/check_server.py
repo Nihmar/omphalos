@@ -4,7 +4,7 @@ Starts the server (or uses one already running with --url), then checks:
 the model listing; chat completions whole and streamed (the same text, the
 same reasoning split, usage); a chat's next turn reusing the cached prompt;
 a tool call round trip; stop strings and length limits; raw completions;
-seeded sampling; the errors of invalid requests; and the --log-json events the
+seeded sampling; constrained JSON (response_format); the errors of invalid requests; and the --log-json events the
 TUI reads (#304).
 
     uv run python check_server.py --server ../engine/build/omph-server \
@@ -136,6 +136,8 @@ def main() -> None:
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--tools", default="", help="start the server with --tools (e.g. all) and check the agent "
                     "tools (#380); empty: check that /tools answers 403")
+    ap.add_argument("--dflash", help="start the server with this DFlash2 drafter .omph instead of the MTP block")
+    ap.add_argument("--only-json", action="store_true", help="only the response_format checks")
     ap.add_argument("--image", help="also check images (the server gets --mmproj): an image of the moon landing "
                     "front page, e.g. llama.cpp's tools/mtmd/test-1.jpeg")
     ap.add_argument("--mmproj", default="../models/mmproj-Qwen3.8-27B-BF16.gguf")
@@ -149,11 +151,15 @@ def main() -> None:
         url = f"http://127.0.0.1:{port}"
         vision = ["--mmproj", args.mmproj] if args.image else []
         proc = subprocess.Popen([args.server, omph_file(args.model), "--port", str(port), "--ctx", str(args.ctx),
-                                 "--log-json", *(["--tools", args.tools] if args.tools else []), *vision],
+                                 "--log-json", *(["--tools", args.tools] if args.tools else []), *vision,
+                                 *(["--dflash", args.dflash] if args.dflash else [])],
                                 stderr=subprocess.PIPE, text=True, bufsize=1)
         threading.Thread(target=drain_stderr, args=(proc, log_lines), daemon=True).start()
     try:
         wait_health(url, proc, 600)
+        run_json_checks(url)
+        if args.only_json:
+            return finish()
         run_checks(url)
         run_webui_checks(url)
         run_tools_checks(url, args.tools)
@@ -168,9 +174,108 @@ def main() -> None:
         if proc is not None:
             proc.terminate()
             proc.wait(30)
+    finish()
+
+
+def finish() -> None:
     if FAILURES:
         sys.exit(f"{len(FAILURES)} check(s) failed")
     print("all server checks passed")
+
+
+def conforms(value: object, schema: dict) -> bool:
+    """The response_format subset of JSON Schema, keys in the order of `properties`."""
+    if "enum" in schema:
+        return value in schema["enum"]
+    kind = schema.get("type")
+    if kind == "object":
+        props = schema.get("properties")
+        if not isinstance(value, dict) or props is None:
+            return isinstance(value, dict)
+        return (set(schema.get("required", [])) <= set(value) and list(value) == [k for k in props if k in value]
+                and all(conforms(v, props[k]) for k, v in value.items()))
+    if kind == "array":
+        return (isinstance(value, list) and len(value) <= schema.get("maxItems", len(value))
+                and all(conforms(v, schema.get("items", {})) for v in value))
+    if kind in ("integer", "number"):
+        return isinstance(value, int if kind == "integer" else (int, float)) and not isinstance(value, bool)
+    return {"string": isinstance(value, str), "boolean": isinstance(value, bool), "null": value is None}.get(kind, True)
+
+
+TRANSLATION = {"type": "object", "properties": {"1": {"type": "string"}, "2": {"type": "string"}},
+               "required": ["1", "2"], "additionalProperties": False}
+REVISION = {"type": "object", "properties": {"correzioni": {"type": "array", "maxItems": 3, "items": {
+    "type": "object", "properties": {"n": {"type": "integer"}, "tipo": {"enum": ["grammatica", "ortografia", "stile"]},
+                                     "prima": {"type": "string"}, "dopo": {"type": "string"}},
+    "required": ["n", "tipo", "prima", "dopo"], "additionalProperties": False}}},
+    "required": ["correzioni"], "additionalProperties": False}
+JSON_CASES = [
+    ("translation", TRANSLATION,
+     ("Translate each numbered paragraph into Italian, keeping the typographic quotes.\n\n"
+      "1. “Why is it so cold?” she asked. “It’s already spring.”\n2. Nobody answered; the café was empty.")),
+    ("revision", REVISION,
+     ("List the mistakes in these numbered Italian sentences, each with its correction.\n\n"
+      "1. Perche non sei venuto?\n2. Io ho andato a casa.\n3. Un\u2019amico mi ha chiamato.\n4. Qual\u2019è il problema?\n"
+      "5. Se io sarei ricco, viaggerei.")),
+    ("Korean", TRANSLATION, "Translate each numbered paragraph into Korean.\n\n1. Good morning.\n2. See you \"tomorrow\"."),
+    # nothing in the prompt says JSON: the constraint alone makes it
+    ("unprompted", {"type": "object", "properties": {"city": {"type": "string"}, "country": {"type": "string"},
+                                                     "population": {"type": "integer"}, "coastal": {"type": "boolean"}},
+                    "required": ["city", "country", "population"], "additionalProperties": False}, "Tell me about Lisbon."),
+]
+
+
+def run_json_checks(url: str) -> None:
+    """response_format: every answer parses and conforms, whatever the
+    decoding, and what is not supported is a 400 that names it."""
+    client = openai.OpenAI(base_url=url + "/v1", api_key="none", timeout=600)
+    model = client.models.list().data[0].id
+
+    def ask(prompt: str, fmt: dict, thinking: bool, temperature: float, **kw) -> dict:
+        return {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 3000,
+                "temperature": temperature, "seed": 11, "response_format": fmt,
+                "extra_body": {"chat_template_kwargs": {"enable_thinking": thinking},
+                               **({"reasoning_effort": "low"} if thinking else {})}, **kw}
+
+    def judge(what: str, text: str | None, schema: dict, finish: str | None) -> None:
+        try:
+            value = json.loads(text or "")
+        except json.JSONDecodeError as e:
+            check(False, f"{what}: not JSON ({e}, {finish}): {text!r}")
+            return
+        check(conforms(value, schema) and finish == "stop", f"{what}: {finish} {text!r}")
+
+    for thinking in (False, True):
+        for temperature in (0.0, 0.3):
+            for name, schema, prompt in JSON_CASES:
+                fmt = {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": schema}}
+                r = client.chat.completions.create(**ask(prompt, fmt, thinking, temperature)).choices[0]
+                what = f"json {name}, thinking {'on' if thinking else 'off'}, temperature {temperature}"
+                judge(what, r.message.content, schema, r.finish_reason)
+                check(bool(getattr(r.message, "reasoning_content", None)) == thinking, f"{what}: the reasoning is apart")
+    schema, prompt = JSON_CASES[0][1], JSON_CASES[0][2]
+    fmt = {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
+    for thinking in (False, True):
+        kw = ask(prompt, fmt, thinking, 0.0)
+        whole = client.chat.completions.create(**kw).choices[0].message.content
+        _, content, _, finish, _ = stream_chat(client, **kw)
+        check(content == whole and finish == "stop", f"json streamed as whole, thinking {thinking}: {content!r}")
+    # penalized greedy decodes without drafts, on the host's argmax
+    kw = ask(prompt, fmt, False, 0.0)
+    kw["extra_body"]["repeat_penalty"] = 1.05
+    r = client.chat.completions.create(**kw).choices[0]
+    judge("json, penalized greedy", r.message.content, schema, r.finish_reason)
+    r = client.chat.completions.create(**ask("Describe Lisbon as a JSON object.", {"type": "json_object"}, False, 0.0))
+    judge("json_object", r.choices[0].message.content, {"type": "object"}, r.choices[0].finish_reason)
+    r = client.chat.completions.create(**ask(prompt, fmt, False, 0.0, max_tokens=8)).choices[0]
+    check(r.finish_reason == "length" and (r.message.content or "").startswith("{"),
+          f"json cut by max_tokens: {r.finish_reason} {r.message.content!r}")
+    for what, bad in [("minItems", {"type": "json_schema", "json_schema": {"schema": {"type": "array", "minItems": 1}}}),
+                      ("grammar", {"type": "grammar"}), ("schema", {"type": "json_schema", "json_schema": {}})]:
+        code, body = raw_post(url, "/v1/chat/completions", json.dumps(
+            {"messages": [{"role": "user", "content": "Hi"}], "response_format": bad}).encode())
+        check(code == 400 and what in body["error"]["message"] and body["error"]["param"] == "response_format",
+              f"response_format refused: {code} {body.get('error', {}).get('message')!r}")
 
 
 def run_checks(url: str) -> None:

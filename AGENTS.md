@@ -220,6 +220,8 @@ uv run python check_warm_server.py [--mmproj FILE]  # #200: nothing leaks betwee
 uv run python check_server.py [--url URL]         # omph-server end to end with the openai
                                                   # client (starts ../engine/build/omph-server)
     [--image <llama.cpp>/tools/mtmd/test-1.jpeg]  # ... and images (the server gets --mmproj)
+    [--dflash FILE] [--only-json]                 # with the DFlash2 drafter; response_format alone
+uv run python bench_json_constraint.py --url URL  # decode speed with response_format vs without
 uv run python check_vision.py --image <llama.cpp>/tools/mtmd/test-1.jpeg
                                                   # images vs llama.cpp, teacher-forced logits
                                                   # (needs tools/native/dump_mtmd_logits)

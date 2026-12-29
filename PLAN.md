@@ -743,6 +743,7 @@ Details:
 - Verification = forward pass with N = k+1 tokens using the small-batch GEMV kernels (§10.1), DeltaNet in snapshot mode (§10.2), attention writing KV for all N positions.
 - **Greedy:** accept drafts while `draft_j == argmax(p_j)`; the first mismatch is replaced by the verifier's token; plus one bonus token if all are accepted.
 - **Sampling (temperature > 0):** standard speculative sampling (Leviathan et al. / Chen et al.): accept draft token *x* with probability `min(1, p(x)/q(x))`; on rejection sample from `normalize(max(0, p − q))`. This preserves the target distribution exactly. With a truncated-vocab draft, `q` is zero outside the subset → still valid (those tokens are never drafted and remain reachable via the residual distribution).
+- **Constrained JSON (`response_format`):** the grammar state after the accepted tokens checks each verified row in turn (`text/json_grammar.hh`). Greedy keeps the device argmax: when that token is legal it is also the best legal one, so a row comes to the host (1 MB) only when it is not. Sampled rows, already on the host, are masked after the penalties and before the truncations; *p* is then the constrained distribution, and an illegal draft has *p(x)* = 0. The state never rolls back: only accepted tokens move it.
 
 ### 12.7 Rollback — the hybrid-architecture problem
 
