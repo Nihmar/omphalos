@@ -439,7 +439,10 @@ std::string Tokenizer::piece(const int32_t id, const bool special) const {
     const std::string & t = tokens_[(size_t) id];
     const int32_t type = types_[(size_t) id];
     if (type == 3) {
-        return special ? t : std::string();
+        // the reasoning and tool-call tags are output, not framing: Qwen4's file
+        // makes them control tokens, Qwen3.8's user-defined ones (#578)
+        const bool tag = t == "<think>" || t == "</think>" || t == "<tool_call>" || t == "</tool_call>";
+        return special || tag ? t : std::string();
     }
     if (type == 4) {
         return t;

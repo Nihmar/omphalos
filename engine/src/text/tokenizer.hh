@@ -33,7 +33,7 @@ public:
 
     // The bytes of the tokens, concatenated (they may end in the middle of a
     // UTF-8 sequence). Control tokens are written as their text when
-    // `special`, else dropped.
+    // `special`, else dropped, but for the <think> / <tool_call> tags (#578).
     std::string decode(const std::vector<int32_t> & ids, bool special = true) const;
     std::string piece(int32_t id, bool special = true) const;
 

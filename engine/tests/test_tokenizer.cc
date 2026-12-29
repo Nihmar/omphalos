@@ -118,6 +118,9 @@ int main() {
         types.push_back(1);
         merges.push_back(std::string(1u << (k - 1), '=') + " " + std::string(1u << (k - 1), '='));
     }
+    const int32_t id_unthink = (int32_t) tokens.size();
+    tokens.push_back("</think>");  // a control token, as in Qwen4's file (#578)
+    types.push_back(3);
     const int32_t id_gt = 256, id_he = 257, id_gthe = 258, id_ims = 259, id_think = 260;
     Writer w;
     w.u32(0x46554747u);
@@ -172,6 +175,8 @@ int main() {
         CHECK(tok.decode(tok.encode(text)) == text, "decode gives the bytes back");
         CHECK(tok.decode(tok.encode(text), false).find("<|im_start|>") == std::string::npos,
               "control tokens dropped without `special`");
+        CHECK(tok.piece(id_unthink, false) == "</think>" && tok.piece(id_ims, false).empty(),
+              "a control </think> is output, the other control tokens are not (#578)");
         CHECK(tok.find("<think>") == id_think && tok.find("nope") == -1, "find by text");
         // #345: a 1 MB run of one character is one pre-tokenizer word; the old
         // merge loop rescanned every pair after every merge (O(n^2), minutes)
