@@ -1,0 +1,88 @@
+# Qwen4-35B-A3B (UD-Q4_K_M), #578: the QSA selection, the hyper-connections, the chunk buffers and the
+# draft rollback.  RX 9060 XT 16 GB, desktop active, ROCm 7.16, file pages warm unless said.
+# base = main c9ba9f0; each row names the engine commit it was measured at.
+#
+# == One change at a time: a 12,429-token prompt (QSA active), plain greedy, chunk 512
+# one load per row, median of 64 decode steps (OMPH_TIMING, step gpu)
+#   base c9ba9f0                                             22.48 ms
+#   7ba4db5  selection in groups, radix top-k, tile skipping 20.61
+#   a2f13d9  router remainder, casts fused into the norms    19.72
+#   b961d21  hyper-connection launches fused (13 -> 6 a layer) 17.77
+# launches per decode step (rocprofv3): 1342 -> 778; GPU busy 20.38 -> 17.33 ms, gaps 4.57 -> 2.80 ms
+# What is left is weight reads: the shared expert / qkv groups 3.5 ms, the Q8_0 projections and the head
+# 3.5, the experts' gate + up and down 4.9, the host fills 0.8.
+#
+# == A 32,768-token prompt, --chunk 2048, one MTP draft per step, 65 tokens, one run per row
+#                                     prefill    ms/token   VRAM after load   experts per layer in VRAM
+#   base c9ba9f0                      26.38 s    17.57      15,880 MiB        146
+#   d8c6256 (HC buffers 512 at a time) 17.41     15.69      15,446            146
+#   b961d21 (+ fused HC)              16.86      14.45      15,600            148
+#   + shared attention scratch        16.77      14.28      15,516            151   (bytes = the row above)
+#   + pooled keys in f16              16.77      13.84      15,506            151
+# == A 100,000-token prompt, the same options, 33 tokens, one run per row
+#   base c9ba9f0                     148.11 s    26.22      15,834 MiB        137
+#   a2f13d9                           63.75      18.25      15,586            141
+#
+# == MTP drafts per step (3,149-token prompt, 129 tokens), after the rollback fix
+#   1 draft 12.83 ms/token (57 of 71 accepted), 2 drafts 13.45 (65 of 126): one stays the default.
+#
+# == Accuracy
+# last-row KL against llama.cpp (goldens of #573): 52 tokens, every row 0.008219 -> 0.008185 (top-1 98.08 %
+# both); 12,429 tokens 0.001135 -> 0.001103.  7ba4db5, d8c6256, 764453e and 013e1a7 are byte for byte the
+# commit before them (logits and tokens; 12,429 or 32,768 tokens).
+# 128 decode steps at 12,429 tokens, the default run's tokens forced (--gen-force), mean KL / top-1:
+#   HC fused against separate launches (a sum's order: the noise floor)   0.0105 nats  96.1 %
+#   pooled keys f16 against f32                                          0.0072       96.9
+#   default KV (K4 on 3 of 10 layers) against an exact f32 KV             0.0150       90.6
+#   the same with the pooled keys in f16                                 0.0132       89.1
+#   K4 on all ten layers (OMPH_KV_K4=1)                                  0.0177       93.0
+#
+# == Ideas from llama.cpp master 4ce0974e (2026-12-29; the pin stays d8123504)
+#   used: the sparse attention walks the selected cells only (tiles here); the indexer's scores stay f32
+#     (the selection is discrete); the gate's launches merged (all of them, not only down + inject).
+#   already here: fused MoE gate + up + SwiGLU and the weighted expert sum, an LRU expert cache, KV in Q4.
+#   not useful: cache fills overlapped with the shared expert (CUDA; fills on a second stream changed the
+#     text and ran slower here, #513); warmup and a disk tier for experts (the whole set fits pinned RAM);
+#     8-bit float KV and coopmat kernels (no fp8 matrix path on gfx1200).
+#   open: the KV of sparse layers in a mapped file (--kv-offload-dir, its commit 20dfac5): past 262k only.
+#
+# == Serving (omph-server --ctx 202752 --chunk 2048, one server per build; median of the requests, ms/token)
+#                                             base c9ba9f0       c242d73
+#   VRAM after load                           16,158 MiB         15,822 MiB
+#   greedy, 5 short prompts                   16.25              13.80
+#   sampled (temperature > 0), 5              HTTP 500           14.34     (fixed in a2f13d9)
+#   edit of a 1,356-token file, 3             7.17               6.17
+#   two 32,285-token prompts, 5 answers       18.76              14.90
+#   their prefill                             26.8 s             17.2 s
+#
+# == One warm omph-run per cell, 129 tokens (7afb467; the old column is qwen4-launch-576.txt, other prompts)
+#   512 tokens, 1 MTP draft     11.83 ms (13.51)    prefill 0.39 s
+#   512 tokens, plain           15.90    (18.37)
+#   12,429 tokens, 1 MTP draft  13.70    (19.56)    prefill  9.19 s = 1353 t/s (1110)
+#   32,768 tokens, chunk 512    13.08    (18.09)    prefill 24.93 s = 1315 t/s (960)
+#
+# == The other models, base against c242d73: logits and tokens byte-identical in every pair
+#   Qwen3.8-27B IQ3_S, 14,243 tokens, 3 runs each: plain 43.0 = 43.0 ms, 3 MTP drafts 17.93 = 17.95 ms,
+#     prefill 14.85 -> 14.76 s, VRAM 12,084 -> 12,076 MiB
+#   Ornith-1.5-35B-A3B Q4_K_M, 14,243 tokens: plain 13.49 -> 13.46, 1 MTP draft 12.82 = 12.81 ms,
+#     prefill 10.38 -> 10.34 s, VRAM 15,530 -> 15,438 MiB
+#
+# == Completeness, Qwen4 on the final engine code (2434993 unless said)
+#   check_server.py: all 47 checks (base: 6 failures - no </think>, no tool call, and then a 400 on the turn
+#     after a tool call; fixed in 18172e2, 7afb467, 2434993)
+#   check_spec_identity.py (c242d73): speculative = plain on 7 of 7 prompts; also Qwen3.8-27B and Ornith
+#   check_conversations.py --spec mtp (c242d73): 6 of 6; the disk cache across a restart: restored, same answer
+#   tokenizer 217,059 tokens and chat template 27 requests against the references: 0 differences
+#   not covered: images (refused at load), DFlash2 (no drafter for this model)
+#
+# == Long prompts, check_max_context.py, --chunk 2048, one MTP draft, one run per row.  OMPH_NGRAM=0: the
+# text repeats itself, and with the n-gram drafts the same rows read 7.0 and 6.8 ms/token
+#   base c9ba9f0, ctx 202752, 200,000 tokens: prefill 496.4 s  30.3 ms/token  load 16,135  peak 16,179 MiB
+#   2434993, the same                         132.2           18.0           15,801       15,840
+#   2434993, K4 on every layer (OMPH_KV_K4=1) 132.6           17.6           15,829       15,874
+#   2434993, ctx 262144, 250,000 tokens       173.1           18.6           15,845       15,887
+#
+# == UD-Q3_K_XL (2434993 against base)
+#   52 tokens against llama.cpp: KL 0.00569, top-1 100 %; the last row at 12,429 tokens against base: 0.00077
+#   12,429 tokens, plain: 21.36 -> 16.33 ms/token, VRAM 15,662 -> 15,530 MiB, 209 experts per layer both.
+#   Prefill now 8.54 s; the base run's 25.2 s read cold file pages and is not a comparison.

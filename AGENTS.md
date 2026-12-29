@@ -211,6 +211,8 @@ uv run python check_conversations.py [--spec mtp,dflash] [--image FILE]  # #179:
                                                   # conversation: restored, not prefilled, same answer;
                                                   # #339 with --image: the text prefill while the CPU
                                                   # encodes must not shadow the saved conversation
+uv run python check_spec_identity.py --model <model.omph> [--dflash FILE]  # #578: speculative greedy
+    # against plain greedy on one server, 7 prompts up to 12k tokens: same text
 uv run python check_warm_server.py [--mmproj FILE]  # #200: nothing leaks between requests: a warm
     # server's answers (10 prompts, fresh-vs-warm, 2 shuffled orders, 4 configurations) and a
     # canary sentence; needs one server start per prompt for the fresh references (~20 min);
