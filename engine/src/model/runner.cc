@@ -2252,6 +2252,7 @@ bool Runner::verify(const std::vector<int32_t> & toks, const int64_t pos0,
     verify_tokens_ = T;
     verify_pos0_ = pos0;
     argmax.clear();
+    verify_logits_.clear();
     verify_argmax_ = rows == nullptr ? &argmax : nullptr;
     std::vector<float> logits;
     const bool ok = forward(toks, logits, std::string(), pos0, true, nullptr);
@@ -2272,6 +2273,21 @@ bool Runner::verify(const std::vector<int32_t> & toks, const int64_t pos0,
         // the same rule as the device's packed argmax and the sampler's (#318)
         argmax[(size_t) t] = omph::model::argmax_finite(logits.data() + t * h_.n_vocab, h_.n_vocab);
     }
+    verify_logits_ = std::move(logits);
+    return true;
+}
+
+bool Runner::greedy_row(const int64_t t, std::vector<float> & row) {
+    row.resize((size_t) h_.n_vocab);
+    if (!verify_logits_.empty()) {
+        const auto at = verify_logits_.begin() + (std::ptrdiff_t) (t * h_.n_vocab);
+        std::copy(at, at + (std::ptrdiff_t) h_.n_vocab, row.begin());
+        return true;
+    }
+    if (hipMemcpy(row.data(), static_cast<const float *>(logits_) + t * h_.n_vocab, (size_t) h_.n_vocab * 4,
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+        return fail("greedy_row: copy failed");
+    }
     return true;
 }
 
@@ -2289,6 +2305,7 @@ bool Runner::commit(const int64_t accepted, const int64_t drafts_accepted) {
     if (T == 0 || accepted < 1 || accepted > T) {
         return fail("commit: no verification, or accepted out of range");
     }
+    verify_logits_.clear();
     if (h_.qwen4() && (!ple_commit(accepted) || !qsa_commit(accepted))) {
         return false;
     }
